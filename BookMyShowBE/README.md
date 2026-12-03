@@ -1,20 +1,41 @@
 # CinePass (BookMyShow Backend — Spring Boot 3.3 + Spring AI + Razorpay)
 
-A modular-monolith movie ticket booking backend built with **Spring Boot 3.3.4 (Java 21)**, **Spring Data JPA**, **Spring Security (JWT)**, **Flyway + PostgreSQL (Neon)** in production (**H2** in dev/test), **Razorpay** payments with pessimistic row locking and automated expiry/refund handling, and a **Spring AI** assistant backed by **Google Gemini**.
+[![CI](https://github.com/Agnish77/cine/actions/workflows/ci.yml/badge.svg)](https://github.com/Agnish77/cine/actions/workflows/ci.yml)
+
+A modular-monolith movie ticket booking backend built with **Spring Boot 3.3.4 (Java 21)**, **Spring Data JPA**, **Spring Security (JWT)**, **Flyway + PostgreSQL (Neon)** in production (**H2** in dev/test), **Razorpay** payments with pessimistic row locking and automated expiry/refund handling, and a **Spring AI (`1.1.0`) + Google GenAI** concierge.
 
 ---
 
-## Live Demo & Test Credentials
+## Live Demo
 
-- **Frontend (Vercel):** `<VERCEL_DEPLOY_URL>`
-- **Backend (Render):** `<RENDER_DEPLOY_URL>`
-- **Health Probe:** `<RENDER_DEPLOY_URL>/actuator/health/liveness`
+- **Frontend (Vercel):** [https://cine-omega-taupe.vercel.app/](https://cine-omega-taupe.vercel.app/)
+- **Backend Health (Render):** [https://cine-wus7.onrender.com/actuator/health/liveness](https://cine-wus7.onrender.com/actuator/health/liveness) *(API Base: `https://cine-wus7.onrender.com`)*
+- **Cold-Start Note:** Hosted on Render Free + Neon Free tiers. After idle periods, the first request may take **about a minute** to wake up the backend container and database.
 
-> **Note:** On free tiers (Render + Neon), the first request after idle may take ~1 minute due to container cold start and Neon's 5-minute scale-to-zero.
-
-### Demo Credentials
-- **Production (`prod` profile):** Flyway `V2__seed_demo_data.sql` seeds theatres, movies, relative-date shows, and seats with **no default user accounts**. Register a new customer via the UI or `POST /api/v1/auth/register` (optionally bootstrap an admin via `ADMIN_EMAIL` / `ADMIN_PASSWORD`).
+### Demo Account & Razorpay TEST Mode Instructions
+- **Demo Account (optional):** Sign up with any email or use `DEMO_EMAIL` / `DEMO_PASSWORD` (if configured via `VITE_DEMO_EMAIL` / `VITE_DEMO_PASSWORD`).
+- **Razorpay TEST Mode (no real money moves):**
+  - **UPI:** Use `success@razorpay` to simulate a successful payment, or `failure@razorpay` to simulate a payment failure.
+  - **Test Card:** Use any test card shown in Razorpay's docs with any future expiry date and any 3-digit CVV.
+  - **Netbanking:** In the Razorpay popup, choose **Netbanking**, pick any bank, and click **Success**.
+- **Production Seed (`prod` profile):** Flyway (`V2__seed_demo_data.sql`, `V3__seed_more_cities_and_shows.sql`) + `ProdShowRefresher` keep rolling showtimes available across **7 cities** (`Bangalore`, `Mumbai`, `Delhi`, `Hyderabad`, `Pune`, `Kolkata`, `Chennai`) with **no default user accounts** (optionally bootstrap an admin via `ADMIN_EMAIL` / `ADMIN_PASSWORD`).
 - **Local Development (`dev` profile):** `DevDataInitializer` seeds dev-only accounts (`demo@example.com`, `alex@example.com`).
+
+---
+
+## Screenshots
+
+| Catalog & Showtimes | Seat Picker |
+|---|---|
+| ![Catalog](../docs/screenshots/catalog.png) | ![Seat Picker](../docs/screenshots/seat-picker.png) |
+
+| Razorpay Test Checkout | My Bookings |
+|---|---|
+| ![Checkout](../docs/screenshots/checkout.png) | ![My Bookings](../docs/screenshots/my-bookings.png) |
+
+| AI Concierge | Webhook Delivery | CI Pipeline |
+|---|---|---|
+| ![AI Chat](../docs/screenshots/ai-chat.png) | ![Webhook Delivery](../docs/screenshots/webhook-delivery.png) | ![CI Green](../docs/screenshots/ci-green.png) |
 
 ---
 
@@ -44,16 +65,16 @@ flowchart TD
         BookingSvc -->|Per-booking REQUIRES_NEW| ExpiryWorker["BookingExpiryWorker"]
         ExpiryWorker --> DB
         RefundScheduler["RefundRetryScheduler (5m)"] --> BookingSvc
+        ShowRefresher["ProdShowRefresher (Startup + 2 AM)"] --> DB
     end
 
-    subgraph "Spring AI Assistant"
+    subgraph "Spring AI Assistant (Google GenAI)"
         AiCtrl --> AiLimiter["AiRateLimiterService (Sliding Window, Bounded Map)"]
         AiLimiter --> AiSvc["AiAssistantService (60s Timeout, Virtual Threads)"]
-        AiSvc --> ChatClient["Spring AI ChatClient"]
-        ChatClient --> Memory["BoundedChatMemoryRepository (LRU + 30m TTL)"]
-        ChatClient --> Tools["AiToolsService (3 Read-Only @Tool Methods)"]
+        AiSvc --> Memory["BoundedChatMemoryRepository (LRU + 30m TTL)"]
+        AiSvc --> Tools["AiToolsService (Read-Only Tools)"]
         Tools --> DB
-        ChatClient --> Gemini["Google Gemini (OpenAI-Compatible Endpoint)"]
+        AiSvc --> Gemini["Google Gemini (Native google-genai SDK)"]
     end
 ```
 
@@ -71,12 +92,13 @@ flowchart TD
 ## 3. Core Endpoints & Flows
 
 - **Auth (`/api/v1/auth/register`, `/api/v1/auth/login`):** Self-registration forces `ROLE_CUSTOMER` regardless of any `role` field in the payload; passwords require at least 8 characters and are BCrypt-hashed. Unauthenticated requests to protected endpoints receive HTTP `401` (`ApiError` JSON); authenticated requests lacking `ROLE_ADMIN` receive HTTP `403`.
-- **Catalog (`GET /api/movies`, `GET /api/v1/theatres`, `GET /api/v1/shows`):** Show listings fetch available seats via a single batch query (`findAvailableSeatsGroupedByShowId`) to avoid N+1 queries.
+- **Catalog (`GET /api/movies`, `GET /api/v1/theatres`, `GET /api/v1/shows`):** Show listings fetch available seats via a single batch query (`findAvailableSeatsGroupedByShowId`) to avoid N+1 queries; `CatalogService` normalizes `Bengaluru` -> `Bangalore`.
 - **Bookings (`GET /api/v1/bookings/me`, `GET /api/v1/bookings/{id}`, `POST /api/v1/bookings/{id}/cancel`):**
-  - `GET /api/v1/bookings/me` supports `?page=0&size=20` (newest first, `size` capped at `100`), returning a plain JSON array and `X-Total-Count` header.
+  - `GET /api/v1/bookings/me` supports `?page=0&size=20` (newest first, `size` capped at `100`), returning a plain JSON array and `X-Total-Count` header. `BookingResponse` includes `showStartsAt` and `expiresAt`.
   - Ownership enforced on all booking endpoints; cancellation locks `Booking`, rejects `EXPIRED`/`REFUND_FAILED` (409), is idempotent on `CANCELLED`, and keeps seats held (`REFUND_FAILED`) if a gateway refund fails.
-- **Payments (`/api/v1/payments/create-order`, `/verify`, `/webhook`, `/refunds/retry`):**
+- **Payments (`/api/v1/payments/create-order`, `/resume/{bookingId}`, `/verify`, `/webhook`, `/refunds/retry`):**
   - Amounts are computed server-side using `BigDecimal` -> `longValueExact()` paise.
+  - `/resume/{bookingId}` lets an authenticated owner retry payment on an active `PENDING_PAYMENT` hold under `Booking -> Payment` lock.
   - Mock shortcuts (`"sig_mock_dev"`, `pay_mock_*`, mock order fallback) are gated strictly behind `@Profile("dev")`.
 - **Errors & Health:**
   - `ApiExceptionHandler` logs unexpected `Exception` stack traces with an 8-char correlation ID and returns HTTP `500` `"Internal server error (ref: <id>)"` without leaking internal messages.
@@ -84,19 +106,19 @@ flowchart TD
 
 ---
 
-## 4. AI Assistant Design (Spring AI 1.0.3)
+## 4. AI Assistant Design (Spring AI 1.1.0 + Google GenAI)
 
-- **Foundation:** Uses `spring-ai-starter-model-openai` targeting Google Gemini's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`), with model configured via `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`).
-- **Prompt & Tool-Only Retrieval:** `AiAssistantService` passes a fixed `SYSTEM_PROMPT` (no database catalog or booking dump in the prompt). Movie, showtime, and seat data is retrieved on demand only through 3 read-only `@Tool` methods in `AiToolsService` (`@Transactional(readOnly = true)`):
+- **Foundation:** Uses `spring-ai-starter-model-google-genai` (`1.1.0`) with model configured via `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`). In production, `AiAssistantService` executes multi-turn tool calls via the native `com.google.genai.Client` SDK so Gemini 3.x `thoughtSignature` metadata is preserved verbatim across tool-calling rounds.
+- **Prompt & Tool-Only Retrieval:** `AiAssistantService` passes a fixed `SYSTEM_PROMPT` (no database catalog or booking dump in the prompt). Data is retrieved on demand only through read-only methods in `AiToolsService` (`@Transactional(readOnly = true)`):
   1. `findMovies(genre, language, city)`
-  2. `getShowsByCityAndDate(city, date)` (uses batch seat lookup)
+  2. `getShowsByCityAndDate(city, date)` (uses batch seat lookup and `Bengaluru` -> `Bangalore` normalization)
   3. `checkSeatAvailability(showId)`
-  `AiToolsService` has zero dependencies on `BookingRepository` or `PaymentRepository`.
+  4. `getMyBookings` (zero LLM-supplied parameters; queries `BookingRepository` strictly using the authenticated JWT `Customer` ID)
 - **Guardrails & Memory:**
   - User input is truncated to `ai.assistant.max-input-chars` (`1000`).
   - `BoundedChatMemoryRepository` isolates memory by `userId + ":" + sessionId`, keeping up to 20 messages per conversation, 1,000 conversations max (LRU), and 30-minute TTL.
   - `AiRateLimiterService` enforces 10 requests per 60 seconds per user ID (max 1,000 tracked users, 30-minute TTL), returning HTTP `429`.
-  - Requests run on Java 21 virtual threads with `ai.assistant.timeout-seconds=60` in `application.properties` (and `RestClientCustomizer` HTTP timeouts). Upstream failures/timeouts return a generic fallback (`fallback=true`) without leaking raw exceptions or keys.
+  - Requests run on Java 21 virtual threads with `ai.assistant.timeout-seconds=60` in `application.properties`. Upstream failures/timeouts return a generic fallback (`fallback=true`) without leaking raw exceptions or keys.
 
 ---
 
@@ -113,13 +135,14 @@ flowchart TD
 | `RAZORPAY_WEBHOOK_SECRET` | **Yes** | Dev/test dummy webhook secret | Razorpay webhook HMAC secret |
 | `GEMINI_API_KEY` | **Yes** | Dev/test dummy key | Google AI Studio API key |
 | `AI_MODEL` | **Yes** | `gemini-flash-latest` | Target Gemini model ID |
-| `AI_BASE_URL` | No | `https://generativelanguage.googleapis.com/v1beta/openai` | OpenAI-compatible API base URL |
 | `CORS_ALLOWED_ORIGINS` | **Yes** | `http://localhost:5173` | Comma-separated allowed frontend origins |
 | `ADMIN_EMAIL` | No | *(skipped if unset)* | Optional `prod` admin bootstrap email (`ProdAdminInitializer`) |
 | `ADMIN_PASSWORD` | No | *(skipped if unset)* | Optional `prod` admin bootstrap password |
 | `PORT` | No | `8080` | HTTP server port |
 | `VITE_API_BASE_URL` *(frontend)* | **Yes** | `http://localhost:8080` | Backend base URL for Vite frontend |
 | `VITE_RAZORPAY_KEY_ID` *(frontend)* | **Yes** | `rzp_test_YOUR_KEY_HERE` | Public Razorpay key ID for Checkout modal |
+| `VITE_DEMO_EMAIL` *(frontend)* | No | *(hidden if unset)* | Optional demo email for quick-fill button |
+| `VITE_DEMO_PASSWORD` *(frontend)* | No | *(hidden if unset)* | Optional demo password for quick-fill button |
 
 ---
 
@@ -132,25 +155,22 @@ cd BookMyShowBE
 ```
 H2 Console is enabled only in `dev`: `http://localhost:8080/h2-console`.
 
-### Testing Payments (Razorpay Test Mode)
-In the Razorpay popup, choose **Netbanking**, pick any bank, and click **Success**.
-
 ### Running Tests
 ```powershell
 cd BookMyShowBE
 .\mvnw.cmd test
 ```
-Automated test suite (**45 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, and `PaymentAndBookingTests`):
+Automated test suite (**47 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, and `PaymentAndBookingTests`):
 - **Concurrency & Locking:** 10-thread simultaneous booking contention (`testConcurrentBuyersOnlyOneGetsSeat`), 2-thread `expireSingleBooking` vs `verifyAndConfirmPayment` race (`testConcurrentExpiryVsVerifyExactlyOneWinner`), and confirmed booking skipped by expiry.
-- **Payments & Security:** Signature rejection without state mutation, webhook raw HMAC + idempotency, late-payment auto-refund, refund retry idempotency (`amount_refunded`), `sig_mock_dev` rejected outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, `401` on missing token, `403` on non-admin routes, booking ownership/IDOR isolation, and generic `500` correlation-ID error handling.
-- **Data & AI:** Batch seat query equivalence, `/bookings/me` pagination + max size cap (`100`), plus 11 `AiAssistantTests` using a mocked `ChatModel` (auth `401`, session memory isolation, 3 read-only `@Tool` registrations, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and confirming no catalog/booking DB data is embedded in prompts).
+- **Payments & Security:** Signature rejection without state mutation, webhook raw HMAC + idempotency, late-payment auto-refund, refund retry idempotency (`amount_refunded`), `sig_mock_dev` rejected outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, `/resume/{bookingId}` ownership & status checks, `401` on missing token, `403` on non-admin routes, booking ownership/IDOR isolation, and generic `500` correlation-ID error handling.
+- **Data & AI:** Batch seat query equivalence, `/bookings/me` pagination + max size cap (`100`), plus 12 `AiAssistantTests` using a mocked `ChatModel` (auth `401`, session memory isolation, 3 read-only `@Tool` registrations + strictly caller-scoped `getMyBookingsForUser`, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and confirming no catalog/booking DB data is embedded in prompts).
 
 ---
 
 ## 7. Known Limitations
 
 1. **In-Memory Chat Memory & Rate Limiter:** `BoundedChatMemoryRepository` and `AiRateLimiterService` store state in local JVM heap; horizontal scaling across multiple instances would require backing both with Redis.
-2. **Clustered Scheduled Jobs:** `BookingExpiryScheduler` and `RefundRetryScheduler` use Spring `@Scheduled` without distributed locking (e.g., ShedLock); scaling beyond 1 instance would run sweeps on every instance.
+2. **Clustered Scheduled Jobs:** `BookingExpiryScheduler`, `RefundRetryScheduler`, and `ProdShowRefresher` use Spring `@Scheduled` without distributed locking (e.g., ShedLock); scaling beyond 1 instance would run sweeps on every instance.
 3. **Manual `NEEDS_REVIEW` Resolution:** Amount/currency mismatches quarantine payments in `NEEDS_REVIEW` and log errors, but require manual inspection/settlement in Razorpay Dashboard.
 4. **Razorpay Test Mode Only:** Payment integration is configured for Razorpay Test Mode (`rzp_test_*`).
 5. **Free-Tier Cold Starts & Neon Scale-to-Zero:** Render's free tier spins down idle containers (first load can take ~1 minute), and Neon's free tier suspends compute after 5 minutes of inactivity.

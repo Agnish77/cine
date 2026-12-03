@@ -6,6 +6,7 @@ import com.cfs.BookMyShowBE.entity.Movie;
 import com.cfs.BookMyShowBE.service.MovieService;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -25,10 +26,16 @@ public class MovieController {
     }
 
     @GetMapping
-    public List<MovieResponse> getAllMovies() {
-        return movieService.getAllMovies().stream()
+    public ResponseEntity<List<MovieResponse>> getAllMovies(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        Page<Movie> result = movieService.getAllMovies(page, size);
+        List<MovieResponse> content = result.getContent().stream()
                 .map(MovieResponse::from)
                 .toList();
+        return ResponseEntity.ok()
+                .header("X-Total-Count", String.valueOf(result.getTotalElements()))
+                .body(content);
     }
 
     @GetMapping("/{id}")

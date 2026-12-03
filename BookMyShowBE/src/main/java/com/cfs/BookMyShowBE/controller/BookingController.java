@@ -53,7 +53,7 @@ public class BookingController {
             @AuthenticationPrincipal Customer currentUser) {
         if (currentUser == null) {
             throw new org.springframework.web.server.ResponseStatusException(
-                    HttpStatus.NOT_FOUND, "Booking not found");
+                    HttpStatus.UNAUTHORIZED, "Authentication required to view booking");
         }
         return bookingService.find(bookingId, currentUser);
     }

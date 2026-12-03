@@ -1144,4 +1144,18 @@ public class PaymentAndBookingTests {
                         .header("Authorization", "Bearer " + tokenOwner))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
     }
+
+    @Test
+    @DisplayName("35. Movies Pagination: GET /api/movies supports page/size and X-Total-Count")
+    void testGetAllMoviesPagination() throws Exception {
+        movieRepository.save(new Movie("Pagination Movie A", "English", "Drama", 110, "UA", "Desc A", "", ""));
+        movieRepository.save(new Movie("Pagination Movie B", "Hindi", "Action", 125, "UA", "Desc B", "", ""));
+
+        long total = movieRepository.count();
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/movies?page=0&size=2"))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Total-Count", String.valueOf(total)))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.length()").value(2));
+    }
 }

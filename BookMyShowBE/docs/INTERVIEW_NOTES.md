@@ -73,16 +73,16 @@ In `RazorpayService`, all development shortcuts (`"sig_mock_dev"`, `pay_mock_*` 
 
 ## Part 2: Spring AI Assistant Architecture
 
-### Q1: Why was Spring AI 1.0.3 chosen, and how is Google Gemini integrated?
+### Q1: Why was Spring AI 1.1.0 chosen, and how is Google Gemini integrated?
 **Model Answer:**
-The backend runs on Spring Boot `3.3.4`, which pairs with Spring AI `1.0.3`. By using `spring-ai-starter-model-openai` pointed at Google Gemini's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`), we get native Spring AI `ChatClient` tool calling and memory advisors configured via `GEMINI_API_KEY` and `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`).
+The backend runs on Spring Boot `3.3.4` with Spring AI `1.1.0` (`spring-ai-starter-model-google-genai`), configured via `GEMINI_API_KEY` and `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`). In production, `AiAssistantService` executes multi-turn tool calls via the native `com.google.genai.Client` SDK so Gemini `thoughtSignature` metadata is preserved verbatim across tool-calling rounds, while test/mocked environments use `ChatClient` over `ChatModel`.
 
 ---
 
 ### Q2: How does the AI assistant access catalog data and defend against prompt injection?
 **Model Answer:**
 1. **Tool-Only Retrieval (No DB Dump in Prompt):** `AiAssistantService` sends only the fixed `SYSTEM_PROMPT` and the user's message — it does **not** inject database movie lists, showtimes, or user bookings into the prompt.
-2. **Least-Privilege Read-Only Tools (`AiToolsService`):** The model only has 3 `@Tool` methods (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`), each `@Transactional(readOnly = true)`. `AiToolsService` has zero dependencies on `BookingRepository` or `PaymentRepository`.
+2. **Least-Privilege Read-Only Tools (`AiToolsService`):** The model has 3 catalog `@Tool` methods (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`) plus a caller-scoped `getMyBookings` tool (`getMyBookingsForUser(currentUser)`), all `@Transactional(readOnly = true)`. `AiToolsService` has zero dependencies on `BookingService` or `PaymentRepository` and never accepts a user ID from the LLM.
 3. **Input Truncation & Prompt Rules:** User input is truncated to `ai.assistant.max-input-chars` (`1000` in `application.properties`), and `SYSTEM_PROMPT` instructs the model to treat user text strictly as untrusted query data.
 
 ---
@@ -95,7 +95,7 @@ The backend runs on Spring Boot `3.3.4`, which pairs with Spring AI `1.0.3`. By 
 
 ### Q4: How is rate limiting implemented?
 **Model Answer:**
-`AiRateLimiterService` enforces a sliding-window limit of `10` requests per `60` seconds per authenticated user ID (returning HTTP `429`), using a bounded access-ordered `LinkedHashMap` (max `1,000` users, `30`-minute TTL).
+Both `AiRateLimiterService` (AI chat, per authenticated user ID) and `AuthRateLimiterService` (login/register, per client IP and login email) share `SlidingWindowRateLimiter<K>`, a bounded access-ordered `LinkedHashMap` enforcing `10` requests per `60` seconds with a `30`-minute TTL and returning HTTP `429`.
 
 ---
 
@@ -108,5 +108,5 @@ The backend runs on Spring Boot `3.3.4`, which pairs with Spring AI `1.0.3`. By 
 
 ### Q6: What do the automated tests cover?
 **Model Answer:**
-- **`AiAssistantTests` (11 tests, mocked `ChatModel`):** Verifies unauthenticated `401`, per-user/session memory isolation, exact 3 read-only `@Tool` registrations (and zero booking/payment dependencies), input truncation + anti-injection system prompt text, per-user `429` rate limiting, generic fallback without leaking exception secrets, timeout fallback, missing-secret startup guard, bounded memory/rate-limiter eviction, and that prompts contain no catalog or booking data. *(Note: `ChatModel` is mocked; there is no live-LLM evaluation dataset.)*
-- **`PaymentAndBookingTests` (33 tests) & `BookMyShowBeApplicationTests` (1 test):** Cover multi-threaded seat contention (10 threads), 2-thread expiry-vs-verify race, `BookingExpiryWorker` skipping confirmed bookings, `sig_mock_dev` rejection outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, refund failure/retry idempotency, `401`/`403`/generic `500` correlation-ID error responses, batch seat query equivalence, and `/bookings/me` pagination + max size cap.
+- **`AiAssistantTests` (13 tests, mocked `ChatModel`) & `AiEvalTests` (16-case JSON eval dataset):** Verify unauthenticated `401`, per-user/session memory isolation, exact 3 `@Tool` registrations + caller-scoped `getMyBookingsForUser`, a full `ToolCall` round-trip executing `AiToolsService` against H2, input truncation + anti-injection system prompt rules, per-user `429` rate limiting, generic fallback without leaking secrets, timeout fallback, missing-secret startup guard, bounded memory/rate-limiter eviction, prompt hygiene, and 16 deterministic eval cases (`ai-eval-dataset.json`).
+- **`PaymentAndBookingTests` (35 tests), `AuthRateLimiterTests` (3 tests) & `BookMyShowBeApplicationTests` (1 test):** Cover multi-threaded seat contention (10 threads), 2-thread expiry-vs-verify race, `BookingExpiryWorker` skipping confirmed bookings, `sig_mock_dev` rejection outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, refund failure/retry idempotency, `401`/`403`/generic `500` correlation-ID error responses, login/register `429` rate limiting, batch seat query equivalence, and `/bookings/me` + `/api/movies` pagination.

@@ -26,11 +26,14 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.MessageType;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
+import org.springframework.ai.model.tool.ToolCallingManager;
+import org.springframework.ai.model.tool.ToolExecutionResult;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
@@ -80,6 +83,9 @@ public class AiAssistantTests {
 
     @Autowired
     private AiToolsService aiToolsService;
+
+    @Autowired
+    private ToolCallingManager toolCallingManager;
 
     @Autowired
     private AiRateLimiterService rateLimiterService;
@@ -500,5 +506,44 @@ public class AiAssistantTests {
 
         assertTrue(aiToolsService.getMyBookingsForUser(null).isEmpty(),
                 "Null user must receive empty bookings list");
+    }
+
+    @Test
+    @DisplayName("13. Tool-Call Round-Trip: ChatModel ToolCall executes AiToolsService and feeds DB result back")
+    void testToolCallRoundTripExecutesDbTool() throws Exception {
+        AssistantMessage.ToolCall toolCall = new AssistantMessage.ToolCall(
+                "call_1", "function", "findMovies", "{\"genre\":\"Sci-Fi\",\"city\":\"Bangalore\"}");
+        AssistantMessage toolRequestMsg = AssistantMessage.builder()
+                .content("")
+                .toolCalls(List.of(toolCall))
+                .build();
+        ChatResponse firstResponse = new ChatResponse(List.of(new Generation(toolRequestMsg)));
+        ChatResponse secondResponse = mockReply("Inception AI is playing in Bangalore!");
+
+        final ToolExecutionResult[] capturedToolExecution = new ToolExecutionResult[1];
+        when(chatModel.call(any(Prompt.class))).thenAnswer(inv -> {
+            Prompt prompt = inv.getArgument(0);
+            ToolExecutionResult toolResult = toolCallingManager.executeToolCalls(prompt, firstResponse);
+            capturedToolExecution[0] = toolResult;
+            return secondResponse;
+        });
+
+        mockMvc.perform(post("/api/v1/ai/chat")
+                        .header("Authorization", "Bearer " + aliceToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"Any Sci-Fi movies in Bangalore?\",\"sessionId\":\"tool-roundtrip\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.fallback").value(false))
+                .andExpect(jsonPath("$.reply").value("Inception AI is playing in Bangalore!"));
+
+        assertNotNull(capturedToolExecution[0], "ToolCallingManager must execute tool call");
+        List<ToolResponseMessage> toolResponses = capturedToolExecution[0].conversationHistory().stream()
+                .filter(ToolResponseMessage.class::isInstance)
+                .map(ToolResponseMessage.class::cast)
+                .toList();
+        assertFalse(toolResponses.isEmpty(), "Conversation history must include ToolResponseMessage");
+        String toolPayload = toolResponses.get(0).getResponses().get(0).responseData();
+        assertTrue(toolPayload.contains("Inception AI"),
+                "Tool response fed back to model must contain live DB movie title");
     }
 }

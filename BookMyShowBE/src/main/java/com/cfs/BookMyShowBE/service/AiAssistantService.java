@@ -24,7 +24,9 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.MessageType;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.google.genai.GoogleGenAiChatModel;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.AccessDeniedException;
@@ -106,22 +108,40 @@ public class AiAssistantService {
         String sanitizedMessage = truncateInput(request.message().trim());
         String conversationId = currentUser.getId() + ":" + sessionId;
 
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() -> {
+        long startNanos = System.nanoTime();
+        CompletableFuture<AiCallResult> future = CompletableFuture.supplyAsync(() -> {
             if (chatModel instanceof GoogleGenAiChatModel) {
                 return callNativeGeminiWithTools(conversationId, sanitizedMessage, currentUser);
             }
-            return chatClient.prompt()
+            ChatResponse chatResponse = chatClient.prompt()
                     .system(SYSTEM_PROMPT)
                     .user(sanitizedMessage)
                     .tools(aiToolsService)
                     .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId))
                     .call()
-                    .content();
+                    .chatResponse();
+            String text = (chatResponse != null && chatResponse.getResult() != null
+                    && chatResponse.getResult().getOutput() != null)
+                    ? chatResponse.getResult().getOutput().getText()
+                    : null;
+            Usage usage = (chatResponse != null && chatResponse.getMetadata() != null)
+                    ? chatResponse.getMetadata().getUsage()
+                    : null;
+            long promptTokens = usage != null && usage.getPromptTokens() != null ? usage.getPromptTokens() : 0L;
+            long completionTokens = usage != null && usage.getCompletionTokens() != null ? usage.getCompletionTokens() : 0L;
+            long totalTokens = usage != null && usage.getTotalTokens() != null ? usage.getTotalTokens() : 0L;
+            return new AiCallResult(text, 0, promptTokens, completionTokens, totalTokens);
         }, executorService);
 
         try {
-            String reply = future.get(timeoutSeconds, TimeUnit.SECONDS);
-            if (reply == null || reply.isBlank()) {
+            AiCallResult result = future.get(timeoutSeconds, TimeUnit.SECONDS);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            String reply = result.reply();
+            boolean isFallback = reply == null || reply.isBlank();
+            log.info("AI telemetry userId={} sessionId={} model={} latencyMs={} toolCalls={} promptTokens={} completionTokens={} totalTokens={} fallback={}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs,
+                    result.toolCalls(), result.promptTokens(), result.completionTokens(), result.totalTokens(), isFallback);
+            if (isFallback) {
                 return AiChatResponse.fallback(
                         "I could not generate a response right now. Please try rephrasing your question.",
                         sessionId
@@ -130,8 +150,9 @@ public class AiAssistantService {
             return AiChatResponse.success(reply, sessionId);
         } catch (TimeoutException ex) {
             future.cancel(true);
-            log.warn("AI assistant request timed out after {}s for userId={} sessionId={}",
-                    timeoutSeconds, currentUser.getId(), sessionId);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=timeout",
+                    currentUser.getId(), sessionId, aiModel, latencyMs);
             return AiChatResponse.fallback(
                     "The AI assistant timed out while processing your request. Please try again in a moment.",
                     sessionId
@@ -139,23 +160,26 @@ public class AiAssistantService {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             future.cancel(true);
-            log.warn("AI assistant request interrupted for userId={} sessionId={}",
-                    currentUser.getId(), sessionId);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=interrupted",
+                    currentUser.getId(), sessionId, aiModel, latencyMs);
             return AiChatResponse.fallback(
                     "The request was interrupted. Please try again.",
                     sessionId
             );
         } catch (ExecutionException ex) {
             Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-            log.warn("AI assistant model invocation failed for userId={} sessionId={}: {} - {}",
-                    currentUser.getId(), sessionId, cause.getClass().getSimpleName(), cause.getMessage());
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={} - {}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs, cause.getClass().getSimpleName(), cause.getMessage());
             return AiChatResponse.fallback(
                     "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
                     sessionId
             );
         } catch (Exception ex) {
-            log.warn("Unexpected AI assistant error for userId={} sessionId={}: {}",
-                    currentUser.getId(), sessionId, ex.getClass().getSimpleName());
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs, ex.getClass().getSimpleName());
             return AiChatResponse.fallback(
                     "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
                     sessionId
@@ -177,11 +201,14 @@ public class AiAssistantService {
         return client;
     }
 
+    private record AiCallResult(String reply, int toolCalls, long promptTokens, long completionTokens, long totalTokens) {
+    }
+
     /**
      * Invokes Gemini directly via google-genai SDK so model Content (including thoughtSignature)
      * is preserved verbatim across multi-turn tool-calling rounds.
      */
-    private String callNativeGeminiWithTools(String conversationId, String sanitizedMessage, Customer currentUser) {
+    private AiCallResult callNativeGeminiWithTools(String conversationId, String sanitizedMessage, Customer currentUser) {
         List<Content> contents = new ArrayList<>();
         for (Message msg : chatMemory.get(conversationId)) {
             String text = msg.getText();
@@ -205,8 +232,20 @@ public class AiAssistantService {
                 .build();
 
         Client client = getNativeGeminiClient();
+        int toolCallCount = 0;
+        long promptTokens = 0L;
+        long completionTokens = 0L;
+        long totalTokens = 0L;
+
         for (int round = 0; round < 5; round++) {
             GenerateContentResponse response = client.models.generateContent(aiModel, contents, config);
+            if (response.usageMetadata().isPresent()) {
+                var usage = response.usageMetadata().get();
+                promptTokens += usage.promptTokenCount().orElse(0);
+                completionTokens += usage.candidatesTokenCount().orElse(0);
+                totalTokens += usage.totalTokenCount().orElse(0);
+            }
+
             List<FunctionCall> calls = response.functionCalls();
             if (calls == null || calls.isEmpty()) {
                 String reply = response.text();
@@ -216,7 +255,7 @@ public class AiAssistantService {
                             new AssistantMessage(reply)
                     ));
                 }
-                return reply;
+                return new AiCallResult(reply, toolCallCount, promptTokens, completionTokens, totalTokens);
             }
 
             // Preserve exact candidate Content (including thoughtSignature on functionCall parts)
@@ -227,6 +266,7 @@ public class AiAssistantService {
 
             List<Part> responseParts = new ArrayList<>();
             for (FunctionCall call : calls) {
+                toolCallCount++;
                 String name = call.name().orElse("");
                 Map<String, Object> args = call.args().orElse(Map.of());
                 Map<String, Object> result = executeToolCall(name, args, currentUser);
