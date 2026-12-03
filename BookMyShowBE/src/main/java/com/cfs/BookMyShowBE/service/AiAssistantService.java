@@ -14,6 +14,11 @@ import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Tool;
 import com.google.genai.types.Type;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,6 +69,7 @@ public class AiAssistantService {
     private final AiToolsService aiToolsService;
     private final AiRateLimiterService rateLimiterService;
     private final ObjectMapper objectMapper;
+    private final Tracer tracer;
     private final String geminiApiKey;
     private final String aiModel;
     private final int maxInputChars;
@@ -78,6 +84,7 @@ public class AiAssistantService {
             AiToolsService aiToolsService,
             AiRateLimiterService rateLimiterService,
             ObjectMapper objectMapper,
+            Tracer tracer,
             @Value("${spring.ai.google.genai.api-key:}") String geminiApiKey,
             @Value("${spring.ai.google.genai.chat.options.model:gemini-flash-latest}") String aiModel,
             @Value("${ai.assistant.max-input-chars:1000}") int maxInputChars,
@@ -90,6 +97,7 @@ public class AiAssistantService {
         this.aiToolsService = aiToolsService;
         this.rateLimiterService = rateLimiterService;
         this.objectMapper = objectMapper;
+        this.tracer = tracer;
         this.geminiApiKey = geminiApiKey;
         this.aiModel = aiModel;
         this.maxInputChars = maxInputChars;
@@ -108,11 +116,105 @@ public class AiAssistantService {
         String sanitizedMessage = truncateInput(request.message().trim());
         String conversationId = currentUser.getId() + ":" + sessionId;
 
+        Span rootSpan = tracer.spanBuilder("cinepass-ai-chat")
+                .setAttribute("langfuse.observation.type", "agent")
+                .setAttribute("langfuse.trace.name", "cinepass-ai-chat")
+                .setAttribute("langfuse.user.id", String.valueOf(currentUser.getId()))
+                .setAttribute("langfuse.session.id", conversationId)
+                .setAttribute("langfuse.trace.input", sanitizedMessage)
+                .setAttribute("langfuse.observation.input", sanitizedMessage)
+                .startSpan();
+
+        Context parentContext = Context.current().with(rootSpan);
         long startNanos = System.nanoTime();
         CompletableFuture<AiCallResult> future = CompletableFuture.supplyAsync(() -> {
-            if (chatModel instanceof GoogleGenAiChatModel) {
-                return callNativeGeminiWithTools(conversationId, sanitizedMessage, currentUser);
+            try (Scope ignored = parentContext.makeCurrent()) {
+                if (chatModel instanceof GoogleGenAiChatModel) {
+                    return callNativeGeminiWithTools(conversationId, sanitizedMessage, currentUser);
+                }
+                return callSpringAiWithTracing(conversationId, sanitizedMessage);
             }
+        }, executorService);
+
+        try {
+            AiCallResult result = future.get(timeoutSeconds, TimeUnit.SECONDS);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            String reply = result.reply();
+            boolean isFallback = reply == null || reply.isBlank();
+            log.info("AI telemetry userId={} sessionId={} model={} latencyMs={} toolCalls={} promptTokens={} completionTokens={} totalTokens={} fallback={}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs,
+                    result.toolCalls(), result.promptTokens(), result.completionTokens(), result.totalTokens(), isFallback);
+            if (isFallback) {
+                String fallbackMsg = "I could not generate a response right now. Please try rephrasing your question.";
+                rootSpan.setAttribute("langfuse.observation.output", fallbackMsg);
+                rootSpan.setAttribute("langfuse.trace.output", fallbackMsg);
+                rootSpan.setAttribute("langfuse.observation.level", "WARNING");
+                return AiChatResponse.fallback(fallbackMsg, sessionId);
+            }
+            rootSpan.setAttribute("langfuse.observation.output", reply);
+            rootSpan.setAttribute("langfuse.trace.output", reply);
+            return AiChatResponse.success(reply, sessionId);
+        } catch (TimeoutException ex) {
+            future.cancel(true);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=timeout",
+                    currentUser.getId(), sessionId, aiModel, latencyMs);
+            rootSpan.setStatus(StatusCode.ERROR, "Timed out after " + timeoutSeconds + "s");
+            rootSpan.setAttribute("langfuse.observation.level", "ERROR");
+            return AiChatResponse.fallback(
+                    "The AI assistant timed out while processing your request. Please try again in a moment.",
+                    sessionId
+            );
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=interrupted",
+                    currentUser.getId(), sessionId, aiModel, latencyMs);
+            rootSpan.setStatus(StatusCode.ERROR, "Interrupted");
+            rootSpan.setAttribute("langfuse.observation.level", "ERROR");
+            return AiChatResponse.fallback(
+                    "The request was interrupted. Please try again.",
+                    sessionId
+            );
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={} - {}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs, cause.getClass().getSimpleName(), cause.getMessage());
+            rootSpan.recordException(cause);
+            rootSpan.setStatus(StatusCode.ERROR, cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName());
+            rootSpan.setAttribute("langfuse.observation.level", "ERROR");
+            return AiChatResponse.fallback(
+                    "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
+                    sessionId
+            );
+        } catch (Exception ex) {
+            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={}",
+                    currentUser.getId(), sessionId, aiModel, latencyMs, ex.getClass().getSimpleName());
+            rootSpan.recordException(ex);
+            rootSpan.setStatus(StatusCode.ERROR, ex.getClass().getSimpleName());
+            rootSpan.setAttribute("langfuse.observation.level", "ERROR");
+            return AiChatResponse.fallback(
+                    "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
+                    sessionId
+            );
+        } finally {
+            rootSpan.end();
+        }
+    }
+
+    private AiCallResult callSpringAiWithTracing(String conversationId, String sanitizedMessage) {
+        Span genSpan = tracer.spanBuilder("generate-response")
+                .setAttribute("langfuse.observation.type", "generation")
+                .setAttribute("gen_ai.system", "google_genai")
+                .setAttribute("gen_ai.request.model", aiModel)
+                .setAttribute("gen_ai.response.model", aiModel)
+                .setAttribute("langfuse.observation.model.name", aiModel)
+                .setAttribute("langfuse.observation.input", sanitizedMessage)
+                .startSpan();
+        try (Scope ignored = genSpan.makeCurrent()) {
             ChatResponse chatResponse = chatClient.prompt()
                     .system(SYSTEM_PROMPT)
                     .user(sanitizedMessage)
@@ -130,60 +232,19 @@ public class AiAssistantService {
             long promptTokens = usage != null && usage.getPromptTokens() != null ? usage.getPromptTokens() : 0L;
             long completionTokens = usage != null && usage.getCompletionTokens() != null ? usage.getCompletionTokens() : 0L;
             long totalTokens = usage != null && usage.getTotalTokens() != null ? usage.getTotalTokens() : 0L;
-            return new AiCallResult(text, 0, promptTokens, completionTokens, totalTokens);
-        }, executorService);
-
-        try {
-            AiCallResult result = future.get(timeoutSeconds, TimeUnit.SECONDS);
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            String reply = result.reply();
-            boolean isFallback = reply == null || reply.isBlank();
-            log.info("AI telemetry userId={} sessionId={} model={} latencyMs={} toolCalls={} promptTokens={} completionTokens={} totalTokens={} fallback={}",
-                    currentUser.getId(), sessionId, aiModel, latencyMs,
-                    result.toolCalls(), result.promptTokens(), result.completionTokens(), result.totalTokens(), isFallback);
-            if (isFallback) {
-                return AiChatResponse.fallback(
-                        "I could not generate a response right now. Please try rephrasing your question.",
-                        sessionId
-                );
+            genSpan.setAttribute("gen_ai.usage.input_tokens", promptTokens);
+            genSpan.setAttribute("gen_ai.usage.output_tokens", completionTokens);
+            genSpan.setAttribute("gen_ai.usage.total_tokens", totalTokens);
+            if (text != null) {
+                genSpan.setAttribute("langfuse.observation.output", text);
             }
-            return AiChatResponse.success(reply, sessionId);
-        } catch (TimeoutException ex) {
-            future.cancel(true);
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=timeout",
-                    currentUser.getId(), sessionId, aiModel, latencyMs);
-            return AiChatResponse.fallback(
-                    "The AI assistant timed out while processing your request. Please try again in a moment.",
-                    sessionId
-            );
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            future.cancel(true);
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason=interrupted",
-                    currentUser.getId(), sessionId, aiModel, latencyMs);
-            return AiChatResponse.fallback(
-                    "The request was interrupted. Please try again.",
-                    sessionId
-            );
-        } catch (ExecutionException ex) {
-            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={} - {}",
-                    currentUser.getId(), sessionId, aiModel, latencyMs, cause.getClass().getSimpleName(), cause.getMessage());
-            return AiChatResponse.fallback(
-                    "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
-                    sessionId
-            );
-        } catch (Exception ex) {
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            log.warn("AI telemetry userId={} sessionId={} model={} latencyMs={} fallback=true reason={}",
-                    currentUser.getId(), sessionId, aiModel, latencyMs, ex.getClass().getSimpleName());
-            return AiChatResponse.fallback(
-                    "The AI assistant is temporarily unavailable. Please try again in a moment or browse movies directly.",
-                    sessionId
-            );
+            return new AiCallResult(text, 0, promptTokens, completionTokens, totalTokens);
+        } catch (RuntimeException ex) {
+            genSpan.recordException(ex);
+            genSpan.setStatus(StatusCode.ERROR, ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+            throw ex;
+        } finally {
+            genSpan.end();
         }
     }
 
@@ -237,25 +298,58 @@ public class AiAssistantService {
         long completionTokens = 0L;
         long totalTokens = 0L;
 
+        String roundInput = sanitizedMessage;
         for (int round = 0; round < 5; round++) {
-            GenerateContentResponse response = client.models.generateContent(aiModel, contents, config);
-            if (response.usageMetadata().isPresent()) {
-                var usage = response.usageMetadata().get();
-                promptTokens += usage.promptTokenCount().orElse(0);
-                completionTokens += usage.candidatesTokenCount().orElse(0);
-                totalTokens += usage.totalTokenCount().orElse(0);
-            }
+            Span genSpan = tracer.spanBuilder("generate-response")
+                    .setAttribute("langfuse.observation.type", "generation")
+                    .setAttribute("gen_ai.system", "google_genai")
+                    .setAttribute("gen_ai.request.model", aiModel)
+                    .setAttribute("gen_ai.response.model", aiModel)
+                    .setAttribute("langfuse.observation.model.name", aiModel)
+                    .setAttribute("langfuse.observation.input", roundInput)
+                    .startSpan();
 
-            List<FunctionCall> calls = response.functionCalls();
-            if (calls == null || calls.isEmpty()) {
-                String reply = response.text();
-                if (reply != null && !reply.isBlank()) {
-                    chatMemory.add(conversationId, List.of(
-                            new UserMessage(sanitizedMessage),
-                            new AssistantMessage(reply)
-                    ));
+            GenerateContentResponse response;
+            List<FunctionCall> calls;
+            try (Scope ignored = genSpan.makeCurrent()) {
+                response = client.models.generateContent(aiModel, contents, config);
+                String resolvedModel = response.modelVersion().orElse(aiModel);
+                genSpan.setAttribute("gen_ai.response.model", resolvedModel);
+                genSpan.setAttribute("langfuse.observation.model.name", resolvedModel);
+                if (response.usageMetadata().isPresent()) {
+                    var usage = response.usageMetadata().get();
+                    long inTok = usage.promptTokenCount().orElse(0);
+                    long outTok = usage.candidatesTokenCount().orElse(0);
+                    long totTok = usage.totalTokenCount().orElse(0);
+                    promptTokens += inTok;
+                    completionTokens += outTok;
+                    totalTokens += totTok;
+                    genSpan.setAttribute("gen_ai.usage.input_tokens", inTok);
+                    genSpan.setAttribute("gen_ai.usage.output_tokens", outTok);
+                    genSpan.setAttribute("gen_ai.usage.total_tokens", totTok);
                 }
-                return new AiCallResult(reply, toolCallCount, promptTokens, completionTokens, totalTokens);
+                calls = response.functionCalls();
+                if (calls == null || calls.isEmpty()) {
+                    String reply = response.text();
+                    if (reply != null) {
+                        genSpan.setAttribute("langfuse.observation.output", reply);
+                    }
+                    if (reply != null && !reply.isBlank()) {
+                        chatMemory.add(conversationId, List.of(
+                                new UserMessage(sanitizedMessage),
+                                new AssistantMessage(reply)
+                        ));
+                    }
+                    return new AiCallResult(reply, toolCallCount, promptTokens, completionTokens, totalTokens);
+                }
+                List<String> callNames = calls.stream().map(c -> c.name().orElse("unknown")).toList();
+                genSpan.setAttribute("langfuse.observation.output", "Requested tools: " + callNames);
+            } catch (RuntimeException ex) {
+                genSpan.recordException(ex);
+                genSpan.setStatus(StatusCode.ERROR, ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                throw ex;
+            } finally {
+                genSpan.end();
             }
 
             // Preserve exact candidate Content (including thoughtSignature on functionCall parts)
@@ -265,13 +359,16 @@ public class AiAssistantService {
             contents.add(modelContent);
 
             List<Part> responseParts = new ArrayList<>();
+            List<Map<String, Object>> roundToolOutputs = new ArrayList<>();
             for (FunctionCall call : calls) {
                 toolCallCount++;
                 String name = call.name().orElse("");
                 Map<String, Object> args = call.args().orElse(Map.of());
-                Map<String, Object> result = executeToolCall(name, args, currentUser);
+                Map<String, Object> result = executeToolCallWithTracing(name, args, currentUser);
                 responseParts.add(Part.fromFunctionResponse(name, result));
+                roundToolOutputs.add(Map.of("tool", name, "result", result));
             }
+            roundInput = safeJson(roundToolOutputs);
             contents.add(Content.builder()
                     .role("user")
                     .parts(responseParts)
@@ -279,6 +376,34 @@ public class AiAssistantService {
         }
 
         throw new IllegalStateException("Exceeded maximum Gemini tool-calling rounds");
+    }
+
+    private Map<String, Object> executeToolCallWithTracing(String name, Map<String, Object> args, Customer currentUser) {
+        String spanName = (name == null || name.isBlank()) ? "unknown-tool" : name;
+        Span toolSpan = tracer.spanBuilder(spanName)
+                .setAttribute("langfuse.observation.type", "tool")
+                .setAttribute("langfuse.observation.input", safeJson(args))
+                .startSpan();
+        try (Scope ignored = toolSpan.makeCurrent()) {
+            Map<String, Object> result = executeToolCall(name, args, currentUser);
+            toolSpan.setAttribute("langfuse.observation.output", safeJson(result));
+            if (result.containsKey("error")) {
+                toolSpan.setAttribute("langfuse.observation.level", "ERROR");
+                toolSpan.setStatus(StatusCode.ERROR, String.valueOf(result.get("error")));
+            }
+            return result;
+        } finally {
+            toolSpan.end();
+        }
+    }
+
+    private String safeJson(Object obj) {
+        try {
+            String json = objectMapper.writeValueAsString(obj);
+            return json.length() <= 4000 ? json : json.substring(0, 4000) + "...";
+        } catch (Exception ex) {
+            return String.valueOf(obj);
+        }
     }
 
     private Tool buildGeminiTools() {
