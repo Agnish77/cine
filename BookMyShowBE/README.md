@@ -1,8 +1,8 @@
-# CinePass (BookMyShow Backend — Spring Boot 3.3 + Spring AI + Razorpay)
+# CinePass (BookMyShow Fullstack — Spring Boot 3.3 + Spring AI + Razorpay + React)
 
 [![CI](https://github.com/Agnish77/cine/actions/workflows/ci.yml/badge.svg)](https://github.com/Agnish77/cine/actions/workflows/ci.yml)
 
-A modular-monolith movie ticket booking backend built with **Spring Boot 3.3.4 (Java 21)**, **Spring Data JPA**, **Spring Security (JWT)**, **Flyway + PostgreSQL (Neon)** in production (**H2** in dev/test), **Razorpay** payments with pessimistic row locking and automated expiry/refund handling, and a **Spring AI (`1.1.0`) + Google GenAI** concierge.
+A modular-monolith movie ticket booking platform built with **Spring Boot 3.3.4 (Java 21)**, **Spring Data JPA**, **Spring Security (JWT)**, **Flyway + PostgreSQL (Neon)** in production (**H2** in dev/test), **Razorpay** payments with pessimistic row locking and automated expiry/refund handling, a **Spring AI (`1.1.0`) + Google GenAI** concierge traced with **Langfuse (OpenTelemetry)**, and a **React + Vite + Tailwind CSS** frontend.
 
 ---
 
@@ -25,17 +25,19 @@ A modular-monolith movie ticket booking backend built with **Spring Boot 3.3.4 (
 
 ## Screenshots
 
+*(Add PNG screenshots under `docs/screenshots/` to render them here.)*
+
 | Catalog & Showtimes | Seat Picker |
 |---|---|
-| ![Catalog](../docs/screenshots/catalog.png) | ![Seat Picker](../docs/screenshots/seat-picker.png) |
+| ![Catalog](docs/screenshots/catalog.png) | ![Seat Picker](docs/screenshots/seat-picker.png) |
 
 | Razorpay Test Checkout | My Bookings |
 |---|---|
-| ![Checkout](../docs/screenshots/checkout.png) | ![My Bookings](../docs/screenshots/my-bookings.png) |
+| ![Checkout](docs/screenshots/checkout.png) | ![My Bookings](docs/screenshots/my-bookings.png) |
 
-| AI Concierge | Webhook Delivery | CI Pipeline |
+| AI Concierge | Langfuse Trace Tree | CI Pipeline |
 |---|---|---|
-| ![AI Chat](../docs/screenshots/ai-chat.png) | ![Webhook Delivery](../docs/screenshots/webhook-delivery.png) | ![CI Green](../docs/screenshots/ci-green.png) |
+| ![AI Chat](docs/screenshots/ai-chat.png) | ![Langfuse Trace](docs/screenshots/langfuse-trace.png) | ![CI Green](docs/screenshots/ci-green.png) |
 
 ---
 
@@ -43,38 +45,40 @@ A modular-monolith movie ticket booking backend built with **Spring Boot 3.3.4 (
 
 ```mermaid
 flowchart TD
-    Client["React / Vite Frontend"] -->|REST + JWT| Security["Spring Security Filter Chain (401 EntryPoint)"]
-    Security --> AuthCtrl["AuthController (/api/v1/auth)"]
+    Client["React / Vite Frontend"] -->|REST + JWT| Security["Spring Security Filter Chain"]
+    Security --> AuthCtrl["AuthController /api/v1/auth"]
     Security --> CatalogCtrl["Movie / Show / Theatre Controllers"]
-    Security --> BookingCtrl["BookingController (/api/v1/bookings)"]
-    Security --> PaymentCtrl["PaymentController (/api/v1/payments)"]
-    Security --> AiCtrl["AiAssistantController (/api/v1/ai)"]
-    Security --> Actuator["Actuator (/actuator/health/**)"]
+    Security --> BookingCtrl["BookingController /api/v1/bookings"]
+    Security --> PaymentCtrl["PaymentController /api/v1/payments"]
+    Security --> AiCtrl["AiAssistantController /api/v1/ai"]
+    Security --> Actuator["Actuator /actuator/health"]
 
-    subgraph "Core Booking & Payment Engine"
+    subgraph BookingEngine["Core Booking & Payment Engine"]
+        AuthCtrl --> AuthLimiter["AuthRateLimiterService"]
         BookingCtrl --> BookingSvc["BookingService"]
         PaymentCtrl --> BookingSvc
-        BookingSvc -->|Booking -> Payment -> Sorted ShowSeat| DB[("H2 (dev/test) / Neon PostgreSQL + Flyway (prod)")]
-        BookingSvc --> RazorpaySvc["RazorpayService (@Profile dev mock gate)"]
+        BookingSvc -->|Booking - Payment - Sorted ShowSeat| DB[("H2 Dev / Neon PostgreSQL + Flyway Prod")]
+        BookingSvc --> RazorpaySvc["RazorpayService"]
         RazorpaySvc --> RzpGateway["Razorpay Gateway API"]
-        RzpGateway -->|Webhook (Raw HMAC SHA256)| PaymentCtrl
+        RzpGateway -->|Webhook Raw HMAC SHA256| PaymentCtrl
     end
 
-    subgraph "Scheduled Background Jobs"
-        ExpiryScheduler["BookingExpiryScheduler (60s)"] --> BookingSvc
+    subgraph ScheduledJobs["Scheduled Background Jobs"]
+        ExpiryScheduler["BookingExpiryScheduler 60s"] --> BookingSvc
         BookingSvc -->|Per-booking REQUIRES_NEW| ExpiryWorker["BookingExpiryWorker"]
         ExpiryWorker --> DB
-        RefundScheduler["RefundRetryScheduler (5m)"] --> BookingSvc
-        ShowRefresher["ProdShowRefresher (Startup + 2 AM)"] --> DB
+        RefundScheduler["RefundRetryScheduler 5m"] --> BookingSvc
+        ShowRefresher["ProdShowRefresher Startup + 2 AM"] --> DB
     end
 
-    subgraph "Spring AI Assistant (Google GenAI)"
-        AiCtrl --> AiLimiter["AiRateLimiterService (Sliding Window, Bounded Map)"]
-        AiLimiter --> AiSvc["AiAssistantService (60s Timeout, Virtual Threads)"]
-        AiSvc --> Memory["BoundedChatMemoryRepository (LRU + 30m TTL)"]
-        AiSvc --> Tools["AiToolsService (Read-Only Tools)"]
+    subgraph AiEngine["Spring AI Assistant + Langfuse OTel"]
+        AiCtrl --> AiLimiter["AiRateLimiterService"]
+        AiLimiter --> AiSvc["AiAssistantService 60s Timeout, Virtual Threads"]
+        AiSvc --> Memory["BoundedChatMemoryRepository LRU + 30m TTL"]
+        AiSvc --> Tools["AiToolsService Read-Only Tools"]
         Tools --> DB
-        AiSvc --> Gemini["Google Gemini (Native google-genai SDK)"]
+        AiSvc --> Gemini["Google Gemini Native SDK"]
+        AiSvc -->|OTLP Traces| Langfuse["Langfuse Cloud Observability"]
     end
 ```
 
@@ -91,11 +95,16 @@ flowchart TD
 
 ## 3. Core Endpoints & Flows
 
-- **Auth (`/api/v1/auth/register`, `/api/v1/auth/login`):** Self-registration forces `ROLE_CUSTOMER` regardless of any `role` field in the payload; passwords require at least 8 characters and are BCrypt-hashed. Unauthenticated requests to protected endpoints receive HTTP `401` (`ApiError` JSON); authenticated requests lacking `ROLE_ADMIN` receive HTTP `403`.
-- **Catalog (`GET /api/movies`, `GET /api/v1/theatres`, `GET /api/v1/shows`):** Show listings fetch available seats via a single batch query (`findAvailableSeatsGroupedByShowId`) to avoid N+1 queries; `CatalogService` normalizes `Bengaluru` -> `Bangalore`.
+- **Auth (`/api/v1/auth/register`, `/api/v1/auth/login`):**
+  - Self-registration forces `ROLE_CUSTOMER` regardless of any `role` field in the payload; passwords require at least 8 characters and are BCrypt-hashed.
+  - `AuthRateLimiterService` (backed by `SlidingWindowRateLimiter`) throttles brute-force login/registration attempts per IP and login email (`10` requests per `60s`, returning HTTP `429`).
+  - Unauthenticated requests to protected endpoints receive HTTP `401` (`ApiError` JSON); authenticated requests lacking `ROLE_ADMIN` receive HTTP `403`.
+- **Catalog (`GET /api/movies`, `GET /api/v1/theatres`, `GET /api/v1/shows`):**
+  - `GET /api/movies` supports `?page=0&size=20` (`size` capped at `100`) and returns `X-Total-Count`.
+  - Show listings fetch available seats via a single batch query (`findAvailableSeatsGroupedByShowId`) to avoid N+1 queries; `CatalogService` normalizes `Bengaluru` -> `Bangalore`.
 - **Bookings (`GET /api/v1/bookings/me`, `GET /api/v1/bookings/{id}`, `POST /api/v1/bookings/{id}/cancel`):**
   - `GET /api/v1/bookings/me` supports `?page=0&size=20` (newest first, `size` capped at `100`), returning a plain JSON array and `X-Total-Count` header. `BookingResponse` includes `showStartsAt` and `expiresAt`.
-  - Ownership enforced on all booking endpoints; cancellation locks `Booking`, rejects `EXPIRED`/`REFUND_FAILED` (409), is idempotent on `CANCELLED`, and keeps seats held (`REFUND_FAILED`) if a gateway refund fails.
+  - Ownership enforced on all booking endpoints; cancellation locks `Booking`, rejects `EXPIRED`/`REFUND_FAILED` (`409`), is idempotent on `CANCELLED`, and keeps seats held (`REFUND_FAILED`) if a gateway refund fails.
 - **Payments (`/api/v1/payments/create-order`, `/resume/{bookingId}`, `/verify`, `/webhook`, `/refunds/retry`):**
   - Amounts are computed server-side using `BigDecimal` -> `longValueExact()` paise.
   - `/resume/{bookingId}` lets an authenticated owner retry payment on an active `PENDING_PAYMENT` hold under `Booking -> Payment` lock.
@@ -106,14 +115,18 @@ flowchart TD
 
 ---
 
-## 4. AI Assistant Design (Spring AI 1.1.0 + Google GenAI)
+## 4. AI Assistant Design (Spring AI 1.1.0 + Google GenAI + Langfuse)
 
-- **Foundation:** Uses `spring-ai-starter-model-google-genai` (`1.1.0`) with model configured via `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`). In production, `AiAssistantService` executes multi-turn tool calls via the native `com.google.genai.Client` SDK so Gemini 3.x `thoughtSignature` metadata is preserved verbatim across tool-calling rounds.
+- **Foundation:** Uses `spring-ai-starter-model-google-genai` (`1.1.0`) with model configured via `AI_MODEL` (default `gemini-flash-latest` in `application.properties`; required with no default in `prod`). In production, `AiAssistantService` executes multi-turn tool calls via the native `com.google.genai.Client` SDK so Gemini `thoughtSignature` metadata is preserved verbatim across tool-calling rounds.
 - **Prompt & Tool-Only Retrieval:** `AiAssistantService` passes a fixed `SYSTEM_PROMPT` (no database catalog or booking dump in the prompt). Data is retrieved on demand only through read-only methods in `AiToolsService` (`@Transactional(readOnly = true)`):
   1. `findMovies(genre, language, city)`
   2. `getShowsByCityAndDate(city, date)` (uses batch seat lookup and `Bengaluru` -> `Bangalore` normalization)
   3. `checkSeatAvailability(showId)`
   4. `getMyBookings` (zero LLM-supplied parameters; queries `BookingRepository` strictly using the authenticated JWT `Customer` ID)
+- **Langfuse OpenTelemetry Tracing & Telemetry:**
+  - `LangfuseConfig` initializes an OpenTelemetry `SdkTracerProvider` + `OtlpHttpSpanExporter` targeting `${LANGFUSE_BASE_URL}/api/public/otel/v1/traces` using HTTP Basic auth (`LANGFUSE_PUBLIC_KEY:LANGFUSE_SECRET_KEY`) when keys are configured, and falls back to `OpenTelemetry.noop()` in tests.
+  - Each chat turn emits a structured trace tree: a root `AGENT` span (`cinepass-ai-chat`, tagged with `langfuse.user.id` and `langfuse.session.id`), interleaved per-round `GENERATION` spans (`generate-response` with `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*` token counts, and round inputs), and sibling `TOOL` spans (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`, `getMyBookings`) with JSON arguments and outputs.
+  - `AiAssistantService` also logs structured SLF4J telemetry (`latencyMs`, `toolCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `fallback`) on every turn.
 - **Guardrails & Memory:**
   - User input is truncated to `ai.assistant.max-input-chars` (`1000`).
   - `BoundedChatMemoryRepository` isolates memory by `userId + ":" + sessionId`, keeping up to 20 messages per conversation, 1,000 conversations max (LRU), and 30-minute TTL.
@@ -135,6 +148,9 @@ flowchart TD
 | `RAZORPAY_WEBHOOK_SECRET` | **Yes** | Dev/test dummy webhook secret | Razorpay webhook HMAC secret |
 | `GEMINI_API_KEY` | **Yes** | Dev/test dummy key | Google AI Studio API key |
 | `AI_MODEL` | **Yes** | `gemini-flash-latest` | Target Gemini model ID |
+| `LANGFUSE_PUBLIC_KEY` | No | *(disabled if unset)* | Langfuse project public key (`pk-lf-...`) for OTLP tracing |
+| `LANGFUSE_SECRET_KEY` | No | *(disabled if unset)* | Langfuse project secret key (`sk-lf-...`) for OTLP tracing |
+| `LANGFUSE_BASE_URL` | No | `https://cloud.langfuse.com` | Langfuse host (`https://cloud.langfuse.com` EU or `https://us.cloud.langfuse.com` US) |
 | `CORS_ALLOWED_ORIGINS` | **Yes** | `http://localhost:5173` | Comma-separated allowed frontend origins |
 | `ADMIN_EMAIL` | No | *(skipped if unset)* | Optional `prod` admin bootstrap email (`ProdAdminInitializer`) |
 | `ADMIN_PASSWORD` | No | *(skipped if unset)* | Optional `prod` admin bootstrap password |
@@ -160,18 +176,18 @@ H2 Console is enabled only in `dev`: `http://localhost:8080/h2-console`.
 cd BookMyShowBE
 .\mvnw.cmd test
 ```
-Automated test suite (**47 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, and `PaymentAndBookingTests`):
+Automated test suite (**53 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, `AiEvalTests`, `AuthRateLimiterTests`, and `PaymentAndBookingTests`):
 - **Concurrency & Locking:** 10-thread simultaneous booking contention (`testConcurrentBuyersOnlyOneGetsSeat`), 2-thread `expireSingleBooking` vs `verifyAndConfirmPayment` race (`testConcurrentExpiryVsVerifyExactlyOneWinner`), and confirmed booking skipped by expiry.
-- **Payments & Security:** Signature rejection without state mutation, webhook raw HMAC + idempotency, late-payment auto-refund, refund retry idempotency (`amount_refunded`), `sig_mock_dev` rejected outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, `/resume/{bookingId}` ownership & status checks, `401` on missing token, `403` on non-admin routes, booking ownership/IDOR isolation, and generic `500` correlation-ID error handling.
-- **Data & AI:** Batch seat query equivalence, `/bookings/me` pagination + max size cap (`100`), plus 12 `AiAssistantTests` using a mocked `ChatModel` (auth `401`, session memory isolation, 3 read-only `@Tool` registrations + strictly caller-scoped `getMyBookingsForUser`, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and confirming no catalog/booking DB data is embedded in prompts).
+- **Payments & Security:** Signature rejection without state mutation, webhook raw HMAC + idempotency, late-payment auto-refund, refund retry idempotency (`amount_refunded`), `sig_mock_dev` rejected outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, `/resume/{bookingId}` ownership & status checks, `401` on missing token, `403` on non-admin routes, booking ownership/IDOR isolation, login/register `429` rate limiting (`AuthRateLimiterTests`), and generic `500` correlation-ID error handling.
+- **Data & AI:** Batch seat query equivalence, `/bookings/me` and `/api/movies` pagination + max size cap (`100`), `13` `AiAssistantTests` using a mocked `ChatModel` (including Spring AI `ToolCallingManager` round-trip execution against H2, auth `401`, session memory isolation, 3 read-only `@Tool` registrations + strictly caller-scoped `getMyBookingsForUser`, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and prompt hygiene), plus `AiEvalTests` running a **16-case JSON eval dataset** (`ai-eval-dataset.json`).
 
 ---
 
 ## 7. Known Limitations
 
-1. **In-Memory Chat Memory & Rate Limiter:** `BoundedChatMemoryRepository` and `AiRateLimiterService` store state in local JVM heap; horizontal scaling across multiple instances would require backing both with Redis.
+1. **In-Memory Chat Memory & Rate Limiters:** `BoundedChatMemoryRepository`, `AiRateLimiterService`, and `AuthRateLimiterService` store state in local JVM heap; horizontal scaling across multiple instances would require backing them with Redis.
 2. **Clustered Scheduled Jobs:** `BookingExpiryScheduler`, `RefundRetryScheduler`, and `ProdShowRefresher` use Spring `@Scheduled` without distributed locking (e.g., ShedLock); scaling beyond 1 instance would run sweeps on every instance.
 3. **Manual `NEEDS_REVIEW` Resolution:** Amount/currency mismatches quarantine payments in `NEEDS_REVIEW` and log errors, but require manual inspection/settlement in Razorpay Dashboard.
 4. **Razorpay Test Mode Only:** Payment integration is configured for Razorpay Test Mode (`rzp_test_*`).
 5. **Free-Tier Cold Starts & Neon Scale-to-Zero:** Render's free tier spins down idle containers (first load can take ~1 minute), and Neon's free tier suspends compute after 5 minutes of inactivity.
-6. **AI Test & Docker Verification Scope:** `AiAssistantTests` mocks `ChatModel` (there is no live-LLM evaluation dataset), and `Dockerfile` / `docker-compose.yml` were written without local Docker execution.
+6. **AI Test & Docker Verification Scope:** `AiAssistantTests` mocks `ChatModel` (`AiEvalTests` runs deterministic tool/guardrail evals against `ai-eval-dataset.json` rather than a live-LLM judge), and `Dockerfile` / `docker-compose.yml` were written without local Docker execution.
