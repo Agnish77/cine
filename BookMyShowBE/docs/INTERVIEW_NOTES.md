@@ -60,8 +60,14 @@ In `RazorpayService`, all development shortcuts (`"sig_mock_dev"`, `pay_mock_*` 
 
 ### Q10: How are environments, schemas, and secrets separated?
 **Model Answer:**
-- **Default / `prod` (`application-prod.properties`):** Uses Neon PostgreSQL (`DB_URL`, `DB_USER`, `DB_PASSWORD`), Flyway (`V1__init_schema.sql` + `V2__seed_demo_data.sql`), `ddl-auto=validate`, `H2` console disabled, and **no fallback defaults** for `JWT_SECRET`, `RAZORPAY_*`, `GEMINI_API_KEY`, `AI_MODEL`, or `CORS_ALLOWED_ORIGINS` so missing configuration fails fast on startup. `ProdAdminInitializer` (`@Profile("prod")`) optionally bootstraps an admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
+- **Default / `prod` (`application-prod.properties`):** Uses Neon PostgreSQL (`DB_URL`, `DB_USER`, `DB_PASSWORD`), Flyway (`V1__init_schema.sql` through `V4__seat_waitlist.sql`), `ddl-auto=validate`, `H2` console disabled, and **no fallback defaults** for `JWT_SECRET`, `RAZORPAY_*`, `GEMINI_API_KEY`, `AI_MODEL`, or `CORS_ALLOWED_ORIGINS` so missing configuration fails fast on startup. `ProdAdminInitializer` (`@Profile("prod")`) optionally bootstraps an admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
 - **`dev` / `test` (`application-dev.properties`, `application-test.properties`):** Use H2 with `spring.flyway.enabled=false` and clearly labeled dummy credentials.
+
+---
+
+### Q11: How does the Sold-Out Seat Sniper / Expiry Waitlist work without race conditions?
+**Model Answer:**
+Authenticated users can register a watch on a sold-out or under-capacity show (`POST /api/v1/waitlist/shows/{showId}?desiredSeats=N`, stored in `seat_waitlist` with `uk_waitlist_show_customer`). Whenever seats are freed—either by `BookingService.cancel` (`releaseSeatsInternal`) or `BookingExpiryWorker.expireSingleBooking` (`REQUIRES_NEW`)—`SeatWaitlistService.notifyWaitlistForShow(showId, availableSeats)` runs inside the same transaction right after `show.release(...)`. It transitions matching `WAITING` entries (`desiredSeats <= availableSeats`) to `NOTIFIED`, which the frontend surfaces via a **Seats Freed Up!** banner with a 1-click **Book Now** action.
 
 ---
 
@@ -76,7 +82,7 @@ The backend runs on Spring Boot `3.3.4` with Spring AI `1.1.0` (`spring-ai-start
 ### Q2: How does the AI assistant access catalog data and defend against prompt injection?
 **Model Answer:**
 1. **Tool-Only Retrieval (No DB Dump in Prompt):** `AiAssistantService` sends only the fixed `SYSTEM_PROMPT` and the user's message — it does **not** inject database movie lists, showtimes, or user bookings into the prompt.
-2. **Least-Privilege Read-Only Tools (`AiToolsService`):** The model has 3 catalog `@Tool` methods (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`) plus a caller-scoped `getMyBookings` tool (`getMyBookingsForUser(currentUser)`), all `@Transactional(readOnly = true)`. `AiToolsService` has zero dependencies on `BookingService` or `PaymentRepository` and never accepts a user ID from the LLM.
+2. **Least-Privilege Read-Only Tools (`AiToolsService`):** The model has 4 catalog/planning `@Tool` methods (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`, `planBestSeatsAndBudget`) plus a caller-scoped `getMyBookings` tool (`getMyBookingsForUser(currentUser)`), all `@Transactional(readOnly = true)`. `planBestSeatsAndBudget` uses `SeatRecommendationService` to score seats by row comfort (penalizing front-row neck strain) and horizontal centering, ranking adjacent sweet-spot blocks within budget. `AiToolsService` has zero dependencies on `BookingService` or `PaymentRepository` and never accepts a user ID from the LLM.
 3. **Input Truncation & Prompt Rules:** User input is truncated to `ai.assistant.max-input-chars` (`1000` in `application.properties`), and `SYSTEM_PROMPT` instructs the model to treat user text strictly as untrusted query data.
 
 ---
@@ -102,5 +108,6 @@ Both `AiRateLimiterService` (AI chat, per authenticated user ID) and `AuthRateLi
 
 ### Q6: What do the automated tests cover?
 **Model Answer:**
-- **`AiAssistantTests` (13 tests, mocked `ChatModel`) & `AiEvalTests` (16-case JSON eval dataset):** Verify unauthenticated `401`, per-user/session memory isolation, exact 3 `@Tool` registrations + caller-scoped `getMyBookingsForUser`, a full `ToolCall` round-trip executing `AiToolsService` against H2, input truncation + anti-injection system prompt rules, per-user `429` rate limiting, generic fallback without leaking secrets, timeout fallback, missing-secret startup guard, bounded memory/rate-limiter eviction, prompt hygiene, and 16 deterministic eval cases (`ai-eval-dataset.json`).
-- **`PaymentAndBookingTests` (35 tests), `AuthRateLimiterTests` (3 tests) & `BookMyShowBeApplicationTests` (1 test):** Cover multi-threaded seat contention (10 threads), 2-thread expiry-vs-verify race, `BookingExpiryWorker` skipping confirmed bookings, `sig_mock_dev` rejection outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, refund failure/retry idempotency, `401`/`403`/generic `500` correlation-ID error responses, login/register `429` rate limiting, batch seat query equivalence, and `/bookings/me` + `/api/movies` pagination.
+- **`AiAssistantTests` (13 tests, mocked `ChatModel`) & `AiEvalTests` (16-case JSON eval dataset):** Verify unauthenticated `401`, per-user/session memory isolation, exact 4 `@Tool` registrations + caller-scoped `getMyBookingsForUser`, a full `ToolCall` round-trip executing `AiToolsService` against H2, input truncation + anti-injection system prompt rules, per-user `429` rate limiting, generic fallback without leaking secrets, timeout fallback, missing-secret startup guard, bounded memory/rate-limiter eviction, prompt hygiene, and 16 deterministic eval cases (`ai-eval-dataset.json`).
+- **`SeatWaitlistTests` (4 tests) & `SeatRecommendationTests` (3 tests):** Verify `cancel()` and `BookingExpiryWorker` waitlist notifications, seat-count threshold matching, cross-user waitlist isolation, middle-back center seat scoring, non-adjacent fallback, and `planBestSeatsAndBudget` budget/movie/time filtering.
+- **`PaymentAndBookingTests` (36 tests), `AuthRateLimiterTests` (3 tests) & `BookMyShowBeApplicationTests` (1 test):** Cover multi-threaded seat contention (10 threads), 2-thread expiry-vs-verify race, `BookingExpiryWorker` skipping confirmed bookings, `sig_mock_dev` rejection outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, refund failure/retry idempotency, `401`/`403`/generic `500` correlation-ID error responses, login/register `429` rate limiting, batch seat query equivalence, and `/bookings/me` + `/api/movies` pagination.
