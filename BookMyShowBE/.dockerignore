@@ -1,0 +1,10 @@
+target/
+.env
+.git/
+.gitignore
+data/
+*.mv.db
+*.lock.db
+*.log
+.idea/
+*.iml
