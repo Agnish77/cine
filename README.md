@@ -4,7 +4,8 @@
 
 - **Ordered pessimistic seat locking** (`SELECT ... FOR UPDATE` on sorted seat labels with canonical `Booking -> Payment -> ShowSeat` lock order)
 - **Idempotent Razorpay payments** with per-booking `REQUIRES_NEW` expiry and automatic refund of late payments
-- **Tool-calling AI assistant** (Spring AI + Google GenAI) with **Langfuse OpenTelemetry tracing** and a 16-case **eval suite**
+- **Tool-calling AI assistant** (Spring AI + Google GenAI) with **Sweet-Spot Seat & Budget Planner** (`planBestSeatsAndBudget`), **Langfuse OpenTelemetry tracing**, and a 16-case **eval suite**
+- **Sold-Out Seat Sniper / Expiry Waitlist** (`V4__seat_waitlist.sql`) that alerts watchers when expired holds or cancellations release seats
 - **Deployed on Vercel + Render + Neon** with **Flyway** migrations and **GitHub Actions CI**
 
 A modular-monolith movie ticket booking platform built with **Spring Boot 3.3.4 (Java 21)**, **Spring Data JPA**, **Spring Security (JWT)**, **Flyway + PostgreSQL (Neon)** in production (**H2** in dev/test), **Razorpay** payments with pessimistic row locking and automated expiry/refund handling, a **Spring AI (`1.1.0`) + Google GenAI** concierge traced with **Langfuse (OpenTelemetry)**, and a **React + Vite + Tailwind CSS** frontend.
@@ -48,6 +49,7 @@ flowchart TD
     Security --> CatalogCtrl["Movie / Show / Theatre Controllers"]
     Security --> BookingCtrl["BookingController /api/v1/bookings"]
     Security --> PaymentCtrl["PaymentController /api/v1/payments"]
+    Security --> WaitlistCtrl["WaitlistController /api/v1/waitlist"]
     Security --> AiCtrl["AiAssistantController /api/v1/ai"]
     Security --> Actuator["Actuator /actuator/health"]
 
@@ -55,7 +57,9 @@ flowchart TD
         AuthCtrl --> AuthLimiter["AuthRateLimiterService"]
         BookingCtrl --> BookingSvc["BookingService"]
         PaymentCtrl --> BookingSvc
+        WaitlistCtrl --> WaitlistSvc["SeatWaitlistService"]
         BookingSvc -->|Booking - Payment - Sorted ShowSeat| DB[("H2 Dev / Neon PostgreSQL + Flyway Prod")]
+        BookingSvc -->|Cancel Release| WaitlistSvc
         BookingSvc --> RazorpaySvc["RazorpayService"]
         RazorpaySvc --> RzpGateway["Razorpay Gateway API"]
         RzpGateway -->|Webhook Raw HMAC SHA256| PaymentCtrl
@@ -65,6 +69,7 @@ flowchart TD
         ExpiryScheduler["BookingExpiryScheduler 60s"] --> BookingSvc
         BookingSvc -->|Per-booking REQUIRES_NEW| ExpiryWorker["BookingExpiryWorker"]
         ExpiryWorker --> DB
+        ExpiryWorker -->|Expiry Release| WaitlistSvc
         RefundScheduler["RefundRetryScheduler 5m"] --> BookingSvc
         ShowRefresher["ProdShowRefresher Startup + 2 AM"] --> DB
     end
@@ -104,6 +109,13 @@ flowchart TD
 - **Bookings (`GET /api/v1/bookings/me`, `GET /api/v1/bookings/{id}`, `POST /api/v1/bookings/{id}/cancel`):**
   - `GET /api/v1/bookings/me` supports `?page=0&size=20` (newest first, `size` capped at `100`), returning a plain JSON array and `X-Total-Count` header. `BookingResponse` includes `showStartsAt` and `expiresAt`.
   - Ownership enforced on all booking endpoints; cancellation locks `Booking`, rejects `EXPIRED`/`REFUND_FAILED` (`409`), is idempotent on `CANCELLED`, and keeps seats held (`REFUND_FAILED`) if a gateway refund fails.
+- **Sold-Out Seat Sniper / Expiry Waitlist (`/api/v1/waitlist/shows/{showId}`, `/me`, `/{waitlistId}/acknowledge`, `DELETE /{waitlistId}`):**
+  - Authenticated users can watch sold-out shows for `1–10` seats (`seat_waitlist` table in `V4__seat_waitlist.sql`).
+  - Both `BookingExpiryWorker.expireSingleBooking` (10-min hold expiry) and `BookingService.cancel` call `SeatWaitlistService.notifyWaitlistForShow(...)` inside the seat-release transaction, transitioning matching `WAITING` entries (`desiredSeats <= availableSeats`) to `NOTIFIED`.
+  - Frontend (`CatalogView` + `App`) provides **Notify Me** on sold-out shows, polls active watches, and surfaces a **Seats Freed Up!** banner with a 1-click **Book Now** action.
+- **Frontend UX (`CatalogView`, `SeatPickerModal`):**
+  - **Mobile Inline Showtimes:** On `< lg` viewports, selecting a movie expands its date selector and showtimes inline directly beneath that movie card (accordion style) instead of stacking at the bottom.
+  - **Sweet-Spot Seat Highlighter & Auto-Picker:** `SeatPickerModal` scores seats by row comfort (middle-back preference, front-row neck-strain warning) and horizontal centering, highlighting **Sweet Spot** seats and offering a 1-click **Auto-Pick Best Seats** (`1–4` seats) action.
 - **Payments (`/api/v1/payments/create-order`, `/resume/{bookingId}`, `/verify`, `/webhook`, `/refunds/retry`):**
   - Amounts are computed server-side using `BigDecimal` -> `longValueExact()` paise.
   - `/resume/{bookingId}` lets an authenticated owner retry payment on an active `PENDING_PAYMENT` hold under `Booking -> Payment` lock.
@@ -120,11 +132,12 @@ flowchart TD
 - **Prompt & Tool-Only Retrieval:** `AiAssistantService` passes a fixed `SYSTEM_PROMPT` (no database catalog or booking dump in the prompt). Data is retrieved on demand only through read-only methods in `AiToolsService` (`@Transactional(readOnly = true)`):
   1. `findMovies(genre, language, city)`
   2. `getShowsByCityAndDate(city, date)` (uses batch seat lookup and `Bengaluru` -> `Bangalore` normalization)
-  3. `checkSeatAvailability(showId)`
-  4. `getMyBookings` (zero LLM-supplied parameters; queries `BookingRepository` strictly using the authenticated JWT `Customer` ID and strips internal database IDs such as `id`, `showId`, and `customerId`)
+  3. `checkSeatAvailability(showId)` (includes `recommendedSweetSpotSeats` from `SeatRecommendationService`)
+  4. `planBestSeatsAndBudget(city, date, seatCount, maxTotalBudget, movieTitle, afterHour)` (ranks active shows and adjacent sweet-spot seats within budget using `SeatRecommendationService`)
+  5. `getMyBookings` (zero LLM-supplied parameters; queries `BookingRepository` strictly using the authenticated JWT `Customer` ID and strips internal database IDs such as `id`, `showId`, and `customerId`)
 - **Langfuse OpenTelemetry Tracing & Telemetry:**
   - `LangfuseConfig` initializes an OpenTelemetry `SdkTracerProvider` + `OtlpHttpSpanExporter` targeting `${LANGFUSE_BASE_URL}/api/public/otel/v1/traces` using HTTP Basic auth (`LANGFUSE_PUBLIC_KEY:LANGFUSE_SECRET_KEY`) when keys are configured, and falls back to `OpenTelemetry.noop()` in tests.
-  - **What Langfuse records:** Each chat turn emits a root `AGENT` span (`cinepass-ai-chat`), interleaved per-round `GENERATION` spans (`generate-response`), and sibling `TOOL` spans (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`, `getMyBookings`), carrying `langfuse.user.id` (numeric ID only), `langfuse.session.id`, `gen_ai.request.model` / `gen_ai.response.model`, `gen_ai.usage.*` token counts, input character length (`langfuse.metadata.input_chars`), and error status.
+  - **What Langfuse records:** Each chat turn emits a root `AGENT` span (`cinepass-ai-chat`), interleaved per-round `GENERATION` spans (`generate-response`), and sibling `TOOL` spans (`findMovies`, `getShowsByCityAndDate`, `checkSeatAvailability`, `planBestSeatsAndBudget`, `getMyBookings`), carrying `langfuse.user.id` (numeric ID only), `langfuse.session.id`, `gen_ai.request.model` / `gen_ai.response.model`, `gen_ai.usage.*` token counts, input character length (`langfuse.metadata.input_chars`), and error status.
   - **Privacy / Content Capture (`LANGFUSE_CAPTURE_CONTENT`):** User message text, assistant replies, and tool arguments/outputs are **not sent to Langfuse by default** (`langfuse.capture-content=false`). Set `LANGFUSE_CAPTURE_CONTENT=true` only when you explicitly want prompt/completion/tool payloads recorded in traces.
   - `AiAssistantService` also logs structured SLF4J telemetry (`latencyMs`, `toolCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `fallback`) on every turn.
 - **Guardrails & Memory:**
@@ -177,10 +190,11 @@ H2 Console is enabled only in `dev`: `http://localhost:8080/h2-console`.
 cd BookMyShowBE
 .\mvnw.cmd test
 ```
-Automated test suite (**54 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, `AiEvalTests`, `AuthRateLimiterTests`, and `PaymentAndBookingTests`):
+Automated test suite (**61 tests** across `BookMyShowBeApplicationTests`, `AiAssistantTests`, `AiEvalTests`, `AuthRateLimiterTests`, `PaymentAndBookingTests`, `SeatWaitlistTests`, and `SeatRecommendationTests`):
 - **Concurrency & Locking:** 10-thread simultaneous booking contention (`testConcurrentBuyersOnlyOneGetsSeat`), 2-thread `expireSingleBooking` vs `verifyAndConfirmPayment` race (`testConcurrentExpiryVsVerifyExactlyOneWinner`), and confirmed booking skipped by expiry.
+- **Waitlist & Seat Recommendation:** `SeatWaitlistTests` (4 tests: `cancel` & expiry worker notifications, seat-count threshold filtering, auth & cross-user isolation) and `SeatRecommendationTests` (3 tests: middle-back center preference, non-adjacent fallback, and `planBestSeatsAndBudget` budget/movie/time filtering).
 - **Payments & Security:** Signature rejection without state mutation, webhook raw HMAC + idempotency, late-payment auto-refund, refund retry idempotency (`amount_refunded`), `sig_mock_dev` rejected outside `dev`, `NEEDS_REVIEW` persistence on `/verify`, `/resume/{bookingId}` ownership & status checks, `401` on missing token, `403` on non-admin routes, booking ownership/IDOR isolation, login/register `429` rate limiting (`AuthRateLimiterTests`), and generic `500` correlation-ID error handling.
-- **Data & AI:** Batch seat query equivalence, `/bookings/me` and `/api/movies` pagination + max size cap (`100`), `13` `AiAssistantTests` using a mocked `ChatModel` (including Spring AI `ToolCallingManager` round-trip execution against H2, auth `401`, session memory isolation, 3 read-only `@Tool` registrations + strictly caller-scoped `getMyBookingsForUser`, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and prompt hygiene), plus `AiEvalTests` running a **16-case JSON eval dataset** (`ai-eval-dataset.json`).
+- **Data & AI:** Batch seat query equivalence, `/bookings/me` and `/api/movies` pagination + max size cap (`100`), `13` `AiAssistantTests` using a mocked `ChatModel` (including Spring AI `ToolCallingManager` round-trip execution against H2, auth `401`, session memory isolation, 4 read-only `@Tool` registrations + strictly caller-scoped `getMyBookingsForUser`, input truncation & system prompt guard, rate limit `429`, error/timeout generic fallback, bounded memory/rate-limiter eviction, and prompt hygiene), plus `AiEvalTests` running a **16-case JSON eval dataset** (`ai-eval-dataset.json`).
 
 ---
 
