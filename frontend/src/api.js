@@ -140,6 +140,21 @@ export const api = {
     request('/api/v1/ai/chat', {
       method: 'POST',
       body: JSON.stringify({ message, sessionId })
+    }),
+
+  // Seat Sniper / Expiry Waitlist
+  joinWaitlist: (showId, desiredSeats = 1) =>
+    request(`/api/v1/waitlist/shows/${showId}?desiredSeats=${desiredSeats}`, {
+      method: 'POST'
+    }),
+  getMyWaitlist: () => request('/api/v1/waitlist/me'),
+  acknowledgeWaitlist: (waitlistId) =>
+    request(`/api/v1/waitlist/${waitlistId}/acknowledge`, {
+      method: 'POST'
+    }),
+  leaveWaitlist: (waitlistId) =>
+    request(`/api/v1/waitlist/${waitlistId}`, {
+      method: 'DELETE'
     })
 };
 

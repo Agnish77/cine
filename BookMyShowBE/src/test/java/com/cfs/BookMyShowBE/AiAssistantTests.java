@@ -231,14 +231,14 @@ public class AiAssistantTests {
     }
 
     @Test
-    @DisplayName("3. Read-Only Tools Only: Only findMovies, getShowsByCityAndDate, checkSeatAvailability are registered")
+    @DisplayName("3. Read-Only Tools Only: Only findMovies, getShowsByCityAndDate, checkSeatAvailability, planBestSeatsAndBudget are registered")
     void testReadOnlyToolsAndRegistration() throws Exception {
         // Verify exact @Tool methods on AiToolsService
         Set<String> annotatedToolMethods = Arrays.stream(AiToolsService.class.getDeclaredMethods())
                 .filter(m -> m.isAnnotationPresent(Tool.class))
                 .map(Method::getName)
                 .collect(Collectors.toSet());
-        assertEquals(Set.of("findMovies", "getShowsByCityAndDate", "checkSeatAvailability"), annotatedToolMethods);
+        assertEquals(Set.of("findMovies", "getShowsByCityAndDate", "checkSeatAvailability", "planBestSeatsAndBudget"), annotatedToolMethods);
 
         // Verify AiToolsService has no access to payment or write-service beans
         for (Field field : AiToolsService.class.getDeclaredFields()) {
@@ -262,7 +262,7 @@ public class AiAssistantTests {
         Set<String> registeredToolNames = options.getToolCallbacks().stream()
                 .map(cb -> cb.getToolDefinition().name())
                 .collect(Collectors.toSet());
-        assertEquals(Set.of("findMovies", "getShowsByCityAndDate", "checkSeatAvailability"), registeredToolNames);
+        assertEquals(Set.of("findMovies", "getShowsByCityAndDate", "checkSeatAvailability", "planBestSeatsAndBudget"), registeredToolNames);
 
         // Verify tool execution directly against DB
         List<MovieResponse> movies = aiToolsService.findMovies("Sci-Fi", "English", "Bangalore");

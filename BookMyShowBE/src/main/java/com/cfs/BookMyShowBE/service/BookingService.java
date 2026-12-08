@@ -45,6 +45,7 @@ public class BookingService {
     private final PaymentRepository paymentRepository;
     private final RazorpayService razorpayService;
     private final BookingExpiryWorker bookingExpiryWorker;
+    private final SeatWaitlistService seatWaitlistService;
 
     public BookingService(ShowRepository showRepository,
             ShowSeatRepository showSeatRepository,
@@ -52,7 +53,8 @@ public class BookingService {
             CustomerRepository customerRepository,
             PaymentRepository paymentRepository,
             RazorpayService razorpayService,
-            BookingExpiryWorker bookingExpiryWorker) {
+            BookingExpiryWorker bookingExpiryWorker,
+            SeatWaitlistService seatWaitlistService) {
         this.showRepository = showRepository;
         this.showSeatRepository = showSeatRepository;
         this.bookingRepository = bookingRepository;
@@ -60,6 +62,7 @@ public class BookingService {
         this.paymentRepository = paymentRepository;
         this.razorpayService = razorpayService;
         this.bookingExpiryWorker = bookingExpiryWorker;
+        this.seatWaitlistService = seatWaitlistService;
     }
 
     /**
@@ -642,6 +645,9 @@ public class BookingService {
         List<ShowSeat> seats = showSeatRepository.findForUpdate(booking.getShow().getId(), sortedLabels);
         seats.forEach(ShowSeat::release);
         booking.getShow().release(booking.getSeatLabels().size());
+        seatWaitlistService.notifyWaitlistForShow(
+                booking.getShow().getId(),
+                booking.getShow().getAvailableSeats());
     }
 
     private BigDecimal calculateAmount(Show show, int seatCount) {

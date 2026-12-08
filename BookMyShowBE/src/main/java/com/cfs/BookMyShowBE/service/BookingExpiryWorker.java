@@ -25,13 +25,16 @@ public class BookingExpiryWorker {
     private final BookingRepository bookingRepository;
     private final PaymentRepository paymentRepository;
     private final ShowSeatRepository showSeatRepository;
+    private final SeatWaitlistService seatWaitlistService;
 
     public BookingExpiryWorker(BookingRepository bookingRepository,
                                PaymentRepository paymentRepository,
-                               ShowSeatRepository showSeatRepository) {
+                               ShowSeatRepository showSeatRepository,
+                               SeatWaitlistService seatWaitlistService) {
         this.bookingRepository = bookingRepository;
         this.paymentRepository = paymentRepository;
         this.showSeatRepository = showSeatRepository;
+        this.seatWaitlistService = seatWaitlistService;
     }
 
     /**
@@ -65,6 +68,10 @@ public class BookingExpiryWorker {
 
         booking.expire();
         bookingRepository.save(booking);
+
+        seatWaitlistService.notifyWaitlistForShow(
+                booking.getShow().getId(),
+                booking.getShow().getAvailableSeats());
 
         log.info("Expired booking {} due to payment timeout (10 min). Seats released.", booking.getId());
         return true;

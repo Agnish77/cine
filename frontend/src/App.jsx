@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { BellRing, X } from 'lucide-react';
 import Navbar from './components/Navbar';
 import CatalogView from './components/CatalogView';
 import SeatPickerModal from './components/SeatPickerModal';
 import MyBookingsView from './components/MyBookingsView';
 import AIChatDrawer from './components/AIChatDrawer';
 import AuthModal from './components/AuthModal';
-import { getCurrentUser, clearAuth } from './api';
+import { api, getCurrentUser, clearAuth } from './api';
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -24,6 +25,20 @@ export default function App() {
   const [seatPickerOpen, setSeatPickerOpen] = useState(false);
   const [activeShow, setActiveShow] = useState(null);
   const [activeMovie, setActiveMovie] = useState(null);
+  const [waitlistEntries, setWaitlistEntries] = useState([]);
+
+  const refreshWaitlist = useCallback(async () => {
+    if (!getCurrentUser()) {
+      setWaitlistEntries([]);
+      return;
+    }
+    try {
+      const data = await api.getMyWaitlist();
+      setWaitlistEntries(Array.isArray(data) ? data : []);
+    } catch {
+      // ignore transient polling failures
+    }
+  }, []);
 
   useEffect(() => {
     const savedUser = getCurrentUser();
@@ -44,6 +59,16 @@ export default function App() {
       window.removeEventListener('cinepass:auth-updated', handleAuthUpdated);
     };
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setWaitlistEntries([]);
+      return undefined;
+    }
+    refreshWaitlist();
+    const interval = setInterval(refreshWaitlist, 30000);
+    return () => clearInterval(interval);
+  }, [user, refreshWaitlist]);
 
   useEffect(() => {
     if (theme === 'light') {
@@ -88,6 +113,36 @@ export default function App() {
     handleSetCurrentView('bookings');
   };
 
+  const handleBookFromWaitlist = async (entry) => {
+    try {
+      await api.acknowledgeWaitlist(entry.id);
+      refreshWaitlist();
+    } catch {
+      // still open seat picker
+    }
+    handleSelectShow(
+      {
+        id: entry.showId,
+        startsAt: entry.startsAt,
+        ticketPrice: entry.ticketPrice,
+        availableSeats: entry.availableSeats,
+        theatre: { name: entry.theatreName, city: entry.city }
+      },
+      { id: entry.movieId, title: entry.movieTitle }
+    );
+  };
+
+  const handleDismissWaitlistAlert = async (waitlistId) => {
+    try {
+      await api.acknowledgeWaitlist(waitlistId);
+      setWaitlistEntries((prev) => prev.filter((e) => e.id !== waitlistId));
+    } catch {
+      // ignore
+    }
+  };
+
+  const notifiedAlerts = waitlistEntries.filter((e) => e.status === 'NOTIFIED');
+
   return (
     <div className={`min-h-screen flex flex-col overflow-x-hidden font-sans selection:bg-rose-500 selection:text-white transition-colors duration-200 ${
       theme === 'light' ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-100'
@@ -105,6 +160,38 @@ export default function App() {
         onToggleTheme={toggleTheme}
       />
 
+      {/* Seat Sniper Alerts Banner */}
+      {notifiedAlerts.length > 0 && (
+        <div className="bg-emerald-600 text-white px-4 py-2.5 shadow-sm">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs sm:text-sm">
+            <div className="flex items-center space-x-2">
+              <BellRing className="w-4 h-4 shrink-0 animate-bounce" />
+              <span>
+                <strong>Seats Freed Up!</strong>{' '}
+                {notifiedAlerts[0].movieTitle} at {notifiedAlerts[0].theatreName} ({notifiedAlerts[0].availableSeats} available)
+              </span>
+            </div>
+            <div className="flex items-center space-x-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleBookFromWaitlist(notifiedAlerts[0])}
+                className="px-3 py-1 bg-white text-emerald-700 font-semibold rounded-lg hover:bg-emerald-50 transition text-xs"
+              >
+                Book Now
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDismissWaitlistAlert(notifiedAlerts[0].id)}
+                className="p-1 rounded hover:bg-emerald-500/50 transition"
+                aria-label="Dismiss seat alert"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <main className="flex-1 pb-16">
         {currentView === 'catalog' && (
@@ -112,6 +199,10 @@ export default function App() {
             selectedCity={selectedCity}
             onSelectShow={handleSelectShow}
             theme={theme}
+            user={user}
+            onRequireAuth={() => setAuthModalOpen(true)}
+            waitlistEntries={waitlistEntries}
+            onRefreshWaitlist={refreshWaitlist}
           />
         )}
 

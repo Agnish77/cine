@@ -489,8 +489,37 @@ public class AiAssistantService {
                         "Get ONLY the currently logged-in user's own recent bookings. Takes no parameters. Never call this when the user asks about another person's bookings.")
                 .build();
 
+        FunctionDeclaration planBestSeats = FunctionDeclaration.builder()
+                .name("planBestSeatsAndBudget")
+                .description(
+                        "Find the best shows and adjacent sweet-spot seats within a budget for a city, date, seat count, and optional movie title or after-hour filter.")
+                .parameters(Schema.builder()
+                        .type(Type.Known.OBJECT)
+                        .properties(Map.of(
+                                "city",
+                                Schema.builder().type(Type.Known.STRING)
+                                        .description("City name such as Bangalore, Mumbai, or Delhi").build(),
+                                "date",
+                                Schema.builder().type(Type.Known.STRING)
+                                        .description("Date in YYYY-MM-DD format; defaults to today if omitted").build(),
+                                "seatCount",
+                                Schema.builder().type(Type.Known.INTEGER)
+                                        .description("Number of seats needed (1 to 10); defaults to 2").build(),
+                                "maxTotalBudget",
+                                Schema.builder().type(Type.Known.NUMBER)
+                                        .description("Optional maximum total budget in INR for all seats combined").build(),
+                                "movieTitle",
+                                Schema.builder().type(Type.Known.STRING)
+                                        .description("Optional movie title substring to filter by").build(),
+                                "afterHour",
+                                Schema.builder().type(Type.Known.INTEGER)
+                                        .description("Optional earliest show start hour (0-23), e.g. 19 for 7 PM+").build()))
+                        .required("city")
+                        .build())
+                .build();
+
         return Tool.builder()
-                .functionDeclarations(findMovies, getShows, checkSeats, getMyBookings)
+                .functionDeclarations(findMovies, getShows, checkSeats, getMyBookings, planBestSeats)
                 .build();
     }
 
@@ -507,6 +536,13 @@ public class AiAssistantService {
                 case "checkSeatAvailability" -> aiToolsService.checkSeatAvailability(
                         longArg(args, "showId"));
                 case "getMyBookings" -> aiToolsService.getMyBookingsForUser(currentUser);
+                case "planBestSeatsAndBudget" -> aiToolsService.planBestSeatsAndBudget(
+                        stringArg(args, "city"),
+                        stringArg(args, "date"),
+                        intArg(args, "seatCount"),
+                        doubleArg(args, "maxTotalBudget"),
+                        stringArg(args, "movieTitle"),
+                        intArg(args, "afterHour"));
                 default -> Map.of("error", "Unknown tool: " + name);
             };
             Object jsonSafe = objectMapper.convertValue(rawResult, Object.class);
@@ -530,6 +566,20 @@ public class AiAssistantService {
             return n.longValue();
         }
         return Long.parseLong(String.valueOf(val).trim());
+    }
+
+    private Integer intArg(Map<String, Object> args, String key) {
+        Object val = args.get(key);
+        if (val == null) return null;
+        if (val instanceof Number n) return n.intValue();
+        return Integer.parseInt(String.valueOf(val).trim());
+    }
+
+    private Double doubleArg(Map<String, Object> args, String key) {
+        Object val = args.get(key);
+        if (val == null) return null;
+        if (val instanceof Number n) return n.doubleValue();
+        return Double.parseDouble(String.valueOf(val).trim());
     }
 
     public String truncateInput(String input) {

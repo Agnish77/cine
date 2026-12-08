@@ -38,6 +38,7 @@ export default function SeatPickerModal({
   const [paymentSuccess, setPaymentSuccess] = useState(null);
   const [simulatedModalOpen, setSimulatedModalOpen] = useState(false);
   const [simulatedBank, setSimulatedBank] = useState('CNRB');
+  const [autoPickCount, setAutoPickCount] = useState(2);
 
   // Fetch seat status
   useEffect(() => {
@@ -266,9 +267,81 @@ export default function SeatPickerModal({
   });
 
   // Sort seats inside each row in natural order (e.g. A1, A2, ... A10)
-  Object.keys(rows).forEach((k) => {
+  const sortedRowKeys = Object.keys(rows).sort();
+  sortedRowKeys.forEach((k) => {
     rows[k].sort((a, b) => a.seatLabel.localeCompare(b.seatLabel, undefined, { numeric: true, sensitivity: 'base' }));
   });
+
+  const scoreSeat = (rowIdx, totalRows, colIdx, totalCols) => {
+    const rowRatio = totalRows <= 1 ? 0.65 : rowIdx / (totalRows - 1);
+    let rowScore = 100 - Math.abs(rowRatio - 0.65) * 60;
+    if (totalRows >= 3 && rowIdx === 0) {
+      rowScore -= 25;
+    }
+    const centerCol = (totalCols - 1) / 2;
+    const colSpan = Math.max(1, (totalCols - 1) / 2);
+    const colDist = Math.abs(colIdx - centerCol) / colSpan;
+    const colScore = 100 - colDist * 45;
+    return Math.max(10, Math.min(100, 0.55 * rowScore + 0.45 * colScore));
+  };
+
+  const sweetSpotSet = new Set();
+  const seatScoreMap = {};
+  sortedRowKeys.forEach((rowKey, rowIdx) => {
+    const rowSeats = rows[rowKey];
+    rowSeats.forEach((s, colIdx) => {
+      const sc = scoreSeat(rowIdx, sortedRowKeys.length, colIdx, rowSeats.length);
+      seatScoreMap[s.seatLabel] = sc;
+      if (!s.reserved && sc >= 82) {
+        sweetSpotSet.add(s.seatLabel);
+      }
+    });
+  });
+
+  const frontRowKey = sortedRowKeys.length >= 3 ? sortedRowKeys[0] : null;
+  const hasFrontRowSelected = frontRowKey
+    ? selectedLabels.some((lbl) => lbl.toUpperCase().startsWith(frontRowKey))
+    : false;
+
+  const handleAutoPickBestSeats = () => {
+    if (orderData) return;
+    const count = autoPickCount;
+    let bestAdjacent = null;
+    let bestScore = -1;
+
+    sortedRowKeys.forEach((rowKey) => {
+      const rowSeats = rows[rowKey];
+      for (let i = 0; i <= rowSeats.length - count; i++) {
+        const window = rowSeats.slice(i, i + count);
+        if (window.every((s) => !s.reserved)) {
+          const avg = window.reduce((sum, s) => sum + (seatScoreMap[s.seatLabel] || 50), 0) / count;
+          if (avg > bestScore) {
+            bestScore = avg;
+            bestAdjacent = window.map((s) => s.seatLabel);
+          }
+        }
+      }
+    });
+
+    if (bestAdjacent) {
+      setSelectedLabels(bestAdjacent);
+      setErrorMessage('');
+      return;
+    }
+
+    const fallback = seats
+      .filter((s) => !s.reserved)
+      .sort((a, b) => (seatScoreMap[b.seatLabel] || 50) - (seatScoreMap[a.seatLabel] || 50))
+      .slice(0, count)
+      .map((s) => s.seatLabel);
+
+    if (fallback.length > 0) {
+      setSelectedLabels(fallback);
+      setErrorMessage(fallback.length < count ? `Only ${fallback.length} seat(s) available.` : '');
+    } else {
+      setErrorMessage('No available seats left to auto-pick.');
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
@@ -383,12 +456,53 @@ export default function SeatPickerModal({
         ) : (
           <>
             {/* Curved Screen Graphic */}
-            <div className="mb-8">
+            <div className="mb-5">
               <div className="w-3/4 mx-auto h-2 bg-gradient-to-r from-transparent via-rose-500/60 to-transparent rounded-full shadow-[0_0_15px_rgba(244,63,94,0.5)]"></div>
               <p className="text-[10px] tracking-widest text-center text-slate-500 uppercase mt-2 font-medium">
                 SCREEN THIS WAY
               </p>
             </div>
+
+            {/* Sweet-Spot Auto-Picker Bar */}
+            {!loadingSeats && seats.length > 0 && !orderData && (
+              <div className={`mb-5 p-2.5 sm:p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                isLight ? 'bg-emerald-50/70 border-emerald-200' : 'bg-emerald-950/20 border-emerald-800/40'
+              }`}>
+                <div className="flex items-center space-x-2 text-xs">
+                  <Sparkles className="w-4 h-4 text-emerald-500 shrink-0" />
+                  <span className={`font-medium ${isLight ? 'text-emerald-900' : 'text-emerald-200'}`}>
+                    Sweet-Spot Auto-Pick
+                  </span>
+                </div>
+                <div className="flex items-center space-x-2">
+                  <div className="flex items-center space-x-1">
+                    {[1, 2, 3, 4].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setAutoPickCount(n)}
+                        className={`w-6 h-6 rounded-md text-[11px] font-semibold transition ${
+                          autoPickCount === n
+                            ? 'bg-emerald-600 text-white shadow-sm'
+                            : isLight
+                              ? 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                              : 'bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAutoPickBestSeats}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition"
+                  >
+                    Pick Best Seats
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Seat Grid */}
             {loadingSeats ? (
@@ -409,22 +523,27 @@ export default function SeatPickerModal({
                       {rows[rowKey].map((s) => {
                         const isSelected = selectedLabels.includes(s.seatLabel);
                         const isReserved = s.reserved;
+                        const isSweetSpot = !isReserved && sweetSpotSet.has(s.seatLabel);
 
                         return (
                           <button
                             key={s.seatLabel}
                             disabled={isReserved || (orderData && !isSelected)}
                             onClick={() => toggleSeat(s.seatLabel, isReserved)}
-                            title={isReserved ? `${s.seatLabel} (Reserved)` : `Seat ${s.seatLabel}`}
+                            title={isReserved ? `${s.seatLabel} (Reserved)` : isSweetSpot ? `Seat ${s.seatLabel} • Sweet Spot View` : `Seat ${s.seatLabel}`}
                             className={`h-7 sm:h-8 px-0.5 rounded-md sm:rounded-lg text-[9px] sm:text-xs font-semibold transition flex items-center justify-center ${isReserved
                                 ? isLight
                                   ? 'bg-slate-400/75 text-slate-700 cursor-not-allowed border border-slate-400'
                                   : 'bg-slate-950 text-slate-600 cursor-not-allowed border border-slate-800'
                                 : isSelected
                                   ? 'bg-rose-600 text-white font-bold shadow-md shadow-rose-600/40 scale-105 border border-rose-400'
-                                  : isLight
-                                    ? 'bg-slate-100 text-slate-700 hover:bg-rose-50 hover:border-rose-400 border border-slate-300'
-                                    : 'bg-slate-800/90 text-slate-300 hover:bg-slate-700 hover:border-slate-500 border border-slate-700'
+                                  : isSweetSpot
+                                    ? isLight
+                                      ? 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-400'
+                                      : 'bg-emerald-950/40 text-emerald-300 hover:bg-emerald-900/50 border border-emerald-500/60'
+                                    : isLight
+                                      ? 'bg-slate-100 text-slate-700 hover:bg-rose-50 hover:border-rose-400 border border-slate-300'
+                                      : 'bg-slate-800/90 text-slate-300 hover:bg-slate-700 hover:border-slate-500 border border-slate-700'
                               }`}
                           >
                             {isReserved ? <Lock className="w-2.5 h-2.5 sm:w-3 sm:h-3" /> : s.seatLabel}
@@ -438,11 +557,15 @@ export default function SeatPickerModal({
             )}
 
             {/* Seat Legend */}
-            <div className={`flex flex-wrap items-center justify-center gap-4 sm:gap-6 text-xs py-3 border-t mb-5 sm:mb-6 ${isLight ? 'border-slate-200 text-slate-600' : 'border-slate-800 text-slate-400'
+            <div className={`flex flex-wrap items-center justify-center gap-4 sm:gap-6 text-xs py-3 border-t mb-4 ${isLight ? 'border-slate-200 text-slate-600' : 'border-slate-800 text-slate-400'
               }`}>
               <div className="flex items-center space-x-2">
                 <div className={`w-3.5 h-3.5 rounded border ${isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-800 border-slate-700'}`}></div>
                 <span>Available</span>
+              </div>
+              <div className="flex items-center space-x-2">
+                <div className={`w-3.5 h-3.5 rounded border ${isLight ? 'bg-emerald-50 border-emerald-400' : 'bg-emerald-950/40 border-emerald-500/60'}`}></div>
+                <span>Sweet Spot</span>
               </div>
               <div className="flex items-center space-x-2">
                 <div className="w-3.5 h-3.5 rounded bg-rose-600 border border-rose-400"></div>
@@ -455,6 +578,15 @@ export default function SeatPickerModal({
                 <span>Reserved</span>
               </div>
             </div>
+
+            {hasFrontRowSelected && (
+              <div className={`mb-3 px-3 py-2 rounded-xl border text-[11px] flex items-center space-x-2 ${
+                isLight ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-amber-950/30 border-amber-800/40 text-amber-300'
+              }`}>
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                <span>Front row selected — closer to the screen (consider Sweet Spot rows for a more comfortable angle).</span>
+              </div>
+            )}
 
             {/* Testing Guide Tip */}
             <div className={`p-2.5 rounded-xl border text-[11px] mb-3 flex items-start space-x-2 ${isLight ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-amber-950/20 border-amber-800/40 text-amber-300'
